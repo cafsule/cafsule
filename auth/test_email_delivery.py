@@ -1,4 +1,5 @@
 import io
+import os
 import smtplib
 import socket
 import ssl
@@ -12,6 +13,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
 
 from main.email_utils import email_failure_category, email_failure_exception_types
+from main.settings import _build_database_config
 
 from .models import OTPVerification, User
 from .serializers import EmailDeliveryUnavailable, RegisterSerializer
@@ -24,8 +26,44 @@ class EmailDeliveryConfigurationTests(SimpleTestCase):
         loaded_backend = f'{backend.__class__.__module__}.{backend.__class__.__name__}'
         self.assertEqual(loaded_backend, settings.EMAIL_BACKEND)
 
+    @override_settings(
+        EMAIL_BACKEND='django.core.mail.backends.smtp.EmailBackend',
+        EMAIL_HOST='smtp.gmail.com',
+        EMAIL_PORT=587,
+        EMAIL_USE_TLS=True,
+        EMAIL_USE_SSL=False,
+        EMAIL_HOST_USER='sender@example.com',
+        EMAIL_HOST_PASSWORD='test-app-password',
+    )
+    def test_gmail_configuration_uses_standard_django_smtp(self):
+        connection = get_connection()
+
+        self.assertEqual(connection.host, 'smtp.gmail.com')
+        self.assertEqual(connection.port, 587)
+        self.assertTrue(connection.use_tls)
+        self.assertFalse(connection.use_ssl)
+        self.assertEqual(connection.username, 'sender@example.com')
+        self.assertEqual(connection.password, 'test-app-password')
+
     def test_smtp_timeout_is_bounded(self):
         self.assertGreater(settings.EMAIL_TIMEOUT, 0)
+
+    def test_database_url_is_authoritative_over_legacy_db_host(self):
+        database_url = 'postgresql://user:password@render-db.internal:5432/cafsule?sslmode=require'
+        with patch.dict(
+            os.environ,
+            {'DATABASE_URL': database_url, 'DB_HOST': 'legacy-db-host'},
+        ):
+            config = _build_database_config()
+
+        self.assertEqual(
+            config['ENGINE'],
+            'django.contrib.gis.db.backends.postgis',
+        )
+        self.assertEqual(config['HOST'], 'render-db.internal')
+        self.assertEqual(config['PORT'], 5432)
+        self.assertEqual(config['CONN_MAX_AGE'], 600)
+        self.assertTrue(config['CONN_HEALTH_CHECKS'])
 
     def test_smtp_failure_categories_are_actionable_and_safe(self):
         cases = (
@@ -231,7 +269,7 @@ class EmailDiagnosticCommandTests(SimpleTestCase):
 @override_settings(
     CELERY_TASK_ALWAYS_EAGER=True,
     EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-    DEFAULT_FROM_EMAIL='noreply@cafsule.com',
+    DEFAULT_FROM_EMAIL='noreply@example.com',
 )
 class OTPEmailTaskTests(TestCase):
     def setUp(self):
@@ -247,14 +285,20 @@ class OTPEmailTaskTests(TestCase):
         self.assertEqual(mail.outbox[0].to, [self.user.email])
         self.assertIn('123456', mail.outbox[0].body)
 
-    @patch('auth.tasks.send_mail', side_effect=smtplib.SMTPAuthenticationError(535, b'auth failed'))
+    @patch(
+        'auth.tasks.send_mail',
+        side_effect=smtplib.SMTPAuthenticationError(535, b'auth failed'),
+    )
     def test_smtp_authentication_failure_is_reported_as_failed_task(self, mock_send_mail):
         result = send_otp_email.run(self.user.id, '123456', 'EMAIL_VERIFICATION')
 
         self.assertFalse(result)
         mock_send_mail.assert_called_once()
 
-    @patch('auth.tasks.send_mail', side_effect=smtplib.SMTPAuthenticationError(535, b'auth failed'))
+    @patch(
+        'auth.tasks.send_mail',
+        side_effect=smtplib.SMTPAuthenticationError(535, b'auth failed'),
+    )
     def test_registration_does_not_succeed_when_verification_email_fails(self, mock_send_mail):
         serializer = RegisterSerializer(data={
             'email': 'new-registration@example.com',
@@ -290,7 +334,6 @@ class OTPRequestDispatchTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         otp = OTPVerification.objects.get(user=user, otp_type='EMAIL_VERIFICATION')
-        from .tasks import send_otp_email
         mock_call_task_safely.assert_called_once_with(
             send_otp_email, user.id, otp.otp_code, 'EMAIL_VERIFICATION'
         )

@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DJANGO_SETTINGS_MODULE=main.settings \
-    PORT=7860
+    PORT=10000
 
 WORKDIR /app
 
@@ -37,6 +37,6 @@ RUN groupadd --gid 1000 appgroup \
 
 USER appuser
 
-EXPOSE 7860
+EXPOSE 10000
 
-CMD ["sh", "-c", "python manage.py migrate --noinput && gunicorn main.wsgi:application --bind 0.0.0.0:7860 --workers 2 --timeout 120"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && gunicorn main.wsgi:application --bind 0.0.0.0:${PORT:-10000} --workers 2 --timeout 120"]

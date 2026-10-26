@@ -1,37 +1,61 @@
-# Email delivery and Celery
+# Email delivery
 
-Cafsule sends OTP email through `auth.tasks.send_otp_email`. Registration invokes the task directly, so that email is sent inline by the web process. OTP requests (including resend requests through `/api/auth/otp/request/`) use the existing safe task helper and queue work with Celery. If publishing fails, that helper falls back to in-process execution. A successful OTP request response otherwise means the task was accepted for dispatch; a worker must consume it to send the message.
+The project uses Django's standard SMTP email backend. Registration, OTP,
+verification, password reset, approval, and feedback messages all use Django's
+configured mail connection. Production settings require Gmail SMTP on
+`smtp.gmail.com:587` with STARTTLS enabled and implicit SSL disabled.
 
-## Local host setup
+## Gmail account setup
 
-The host `.env` should point `CELERY_BROKER_URL` at `redis://localhost:6379/0`, and SMTP values should use the configured Gmail account and intended `DEFAULT_FROM_EMAIL`. Start Redis, then start a worker from the project root using the same virtual environment and `.env` as Django:
+Use a Google App Password for `EMAIL_HOST_PASSWORD`; do not use the normal
+Google account password. App Passwords require 2-Step Verification on the
+Google account and may be unavailable for some managed or Advanced Protection
+accounts. Create the App Password in the Google Account security settings and
+enter it without the spaces displayed by Google. Configure `EMAIL_HOST_USER`
+with that Gmail account. `DEFAULT_FROM_EMAIL` should be the same address, or a
+send-as address that Gmail permits for that account.
+
+Keep the account name and App Password in local `.env` or the hosting
+provider's secret environment settings. Never commit or share them. Configure
+`FEEDBACK_RECIPIENT_EMAIL` as the mailbox that should receive feedback
+notifications.
+
+## Render configuration
+
+Set the required SMTP values in the Render web service environment. Use the
+backend's Django email settings in `.env.example`; the sender, Gmail account,
+App Password, and feedback recipient must come from the operator's account.
+The app does not require Resend.
+
+The email diagnostic performs DNS and TCP checks and opens an authenticated
+SMTP/TLS connection, but sends no email unless `--recipient` is supplied:
 
 ```sh
-docker compose up -d redis
-.venv/bin/celery -A main worker --loglevel=info
+python manage.py email_diagnostic
 ```
 
-Run Django in a separate terminal with the same environment. Stop the worker with Ctrl+C.
-
-## Docker Compose
-
-Compose runs Redis and a `celery` worker using the same `.env` file as the web service, with container-local database and Redis hostnames. Start the stack with:
+It sends one test message only when an explicitly controlled recipient is
+provided:
 
 ```sh
-docker compose up -d db redis web celery
+python manage.py email_diagnostic --recipient you-control@example.com
 ```
 
-View task execution with `docker compose logs -f celery`.
+The no-recipient check contacts Gmail to authenticate, so run it only when
+you want to test connectivity from that environment. A successful submission
+means Gmail accepted the message; it does not guarantee inbox placement. No
+real SMTP connection or email send was performed during repository validation.
 
-## Safe SMTP delivery diagnostic
+## Celery and Redis
 
-The command first checks DNS and TCP connectivity to the configured SMTP host/port (using the bounded `EMAIL_TIMEOUT`), then opens Django's SMTP connection (including configured STARTTLS/SSL and authentication). Gmail on port 587 requires `EMAIL_USE_TLS=True`. Without `--recipient`, it sends no email. With an explicit test mailbox, it sends one harmless message. Failures report exception class names and a safe category only; SMTP responses, credentials, and environment values are not logged.
+Redis is not required for Django startup. Registration sends its OTP task
+inline. OTP resend/request paths use Celery and fall back to inline task
+execution if publishing fails. Without a configured broker and worker, those
+requests can send email in the web process and may take longer to complete.
 
-```sh
-.venv/bin/python manage.py email_diagnostic
-.venv/bin/python manage.py email_diagnostic --recipient you-control@example.com
-```
-
-A success means the SMTP server accepted the message for submission; it cannot guarantee inbox placement. Gmail must have the custom `DEFAULT_FROM_EMAIL` configured as a permitted send-as alias if the authenticated Gmail account differs. That alias is an external Gmail/domain setting.
-
-To test Railway's network path, use an authenticated Railway shell/SSH session for the backend service and run `python manage.py email_diagnostic` there. Do not use `railway run` from a local workstation to infer Railway connectivity: that runs the command locally. Do not expose a public diagnostic endpoint. If the one-off check succeeds locally but DNS or TCP fails in Railway, SMTP egress is blocked or unavailable from that runtime; use an HTTPS/API-based transactional email provider rather than changing Gunicorn timeouts or repeatedly altering Gmail settings.
+For asynchronous delivery, configure `CELERY_BROKER_URL` and
+`CELERY_RESULT_BACKEND` from a separately provisioned Redis service and run a
+Celery worker using `celery -A main worker --loglevel=info`. Do not set these
+to `localhost` in Render; a separate worker service and reachable Redis
+instance are required. No Redis service is required for basic application
+startup.

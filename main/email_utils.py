@@ -6,7 +6,6 @@ import ssl
 from django.core.exceptions import ImproperlyConfigured
 
 SMTP_DELIVERY_EXCEPTIONS = (smtplib.SMTPException, OSError, TimeoutError)
-
 EMAIL_DELIVERY_EXCEPTIONS = (
     *SMTP_DELIVERY_EXCEPTIONS,
     ImproperlyConfigured,
@@ -46,6 +45,8 @@ def _direct_email_failure_category(error):
         return 'SMTP connection failed'
     if isinstance(error, smtplib.SMTPException):
         return 'SMTP protocol operation failed'
+    if isinstance(error, ImproperlyConfigured):
+        return 'SMTP configuration is missing'
     if isinstance(error, RuntimeError):
         return 'Email backend did not accept the message'
     return 'Email delivery failed'

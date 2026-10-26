@@ -179,24 +179,16 @@ WSGI_APPLICATION = 'main.wsgi.application'
 def _build_database_config():
     """Return a valid PostGIS PostgreSQL database config.
 
-    Prefer DATABASE_URL when it is set (for managed PostgreSQL providers), while
-    an explicit DB_HOST remains authoritative for the connection host.
-    Otherwise, build it from DB_* variables so local development and Compose can
-    use their appropriate database host without hardcoding credentials in source.
+    DATABASE_URL is authoritative when configured. DB_* variables are only a
+    fallback for local development and Docker Compose.
     """
-    env_database_url = os.getenv('DATABASE_URL')
-    # Compose explicitly blanks the host-run DATABASE_URL by default, preventing
-    # a .env value pointing at 127.0.0.1 from leaking into container networking.
-    # A managed Compose URL is passed separately through COMPOSE_DATABASE_URL.
-    use_compose_db_service = os.getenv('DB_HOST') == 'db' and not env_database_url
-    if env_database_url and not use_compose_db_service:
+    env_database_url = os.getenv('DATABASE_URL', '').strip()
+    if env_database_url:
         config = dj_database_url.config(
             default=env_database_url,
             conn_max_age=600,
             conn_health_checks=True,
         )
-        if 'DB_HOST' in os.environ:
-            config['HOST'] = os.environ['DB_HOST']
         config['ENGINE'] = 'django.contrib.gis.db.backends.postgis'
         return config
 
@@ -227,6 +219,11 @@ def _build_database_config():
     return config
 
 
+_configured_database_url = os.getenv('DATABASE_URL', '').strip()
+if DEBUG and _configured_database_url:
+    raise ImproperlyConfigured('DEBUG must be False when DATABASE_URL is configured.')
+if not DEBUG and not _configured_database_url:
+    raise ImproperlyConfigured('DATABASE_URL must be configured for production deployment.')
 DATABASES = {'default': _build_database_config()}
 
 
@@ -317,46 +314,37 @@ LOGGING = {
 
 
 # Email
-# https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
-
-# MAILERS = {
-#     'default': {
-#         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-#     },
-# }
-
-
 # Token Expiry Settings
 EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS = int(os.getenv('EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS', 24))
 PASSWORD_RESET_TOKEN_EXPIRY_HOURS = int(os.getenv('PASSWORD_RESET_TOKEN_EXPIRY_HOURS', 24))
 
-#Email Configuration
-
-EMAIL_BACKEND = os.getenv('EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
-if not DEBUG and EMAIL_BACKEND == 'django.core.mail.backends.console.EmailBackend':
-    raise ImproperlyConfigured(
-        'A real EMAIL_BACKEND must be configured when DEBUG=False.'
-    )
-EMAIL_HOST = os.getenv('EMAIL_HOST', 'localhost')
-EMAIL_PORT = int(os.getenv('EMAIL_PORT', 25))
-EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
-EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
-EMAIL_USE_TLS = _get_bool_env('EMAIL_USE_TLS', 'False')
+EMAIL_BACKEND = os.getenv(
+    'EMAIL_BACKEND',
+    'django.core.mail.backends.smtp.EmailBackend',
+).strip()
+EMAIL_HOST = os.getenv('EMAIL_HOST', 'smtp.gmail.com').strip()
+EMAIL_PORT = int(os.getenv('EMAIL_PORT', '587'))
+EMAIL_USE_TLS = _get_bool_env('EMAIL_USE_TLS', 'True')
 EMAIL_USE_SSL = _get_bool_env('EMAIL_USE_SSL', 'False')
+EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '').strip()
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '').strip()
 EMAIL_TIMEOUT = int(os.getenv('EMAIL_TIMEOUT', '15'))
-DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', 'noreply@pharmacy-ims.com')
-FEEDBACK_RECIPIENT_EMAIL = os.getenv('FEEDBACK_RECIPIENT_EMAIL', 'codemaniac13@gmail.com')
-if EMAIL_USE_TLS and EMAIL_USE_SSL:
-    raise ImproperlyConfigured('Set only one of EMAIL_USE_TLS and EMAIL_USE_SSL.')
+DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', '').strip()
+FEEDBACK_RECIPIENT_EMAIL = os.getenv(
+    'FEEDBACK_RECIPIENT_EMAIL',
+    'codemaniac13@gmail.com' if DEBUG else '',
+).strip()
+FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:5173').strip().rstrip('/')
 if EMAIL_TIMEOUT <= 0:
     raise ImproperlyConfigured('EMAIL_TIMEOUT must be a positive number of seconds.')
+if EMAIL_USE_TLS and EMAIL_USE_SSL:
+    raise ImproperlyConfigured('EMAIL_USE_TLS and EMAIL_USE_SSL cannot both be enabled.')
 if not DEBUG:
     required_email_settings = {
-        'EMAIL_HOST': os.getenv('EMAIL_HOST', '').strip(),
-        'EMAIL_PORT': os.getenv('EMAIL_PORT', '').strip(),
         'EMAIL_HOST_USER': EMAIL_HOST_USER,
         'EMAIL_HOST_PASSWORD': EMAIL_HOST_PASSWORD,
-        'DEFAULT_FROM_EMAIL': os.getenv('DEFAULT_FROM_EMAIL', '').strip(),
+        'DEFAULT_FROM_EMAIL': DEFAULT_FROM_EMAIL,
+        'FEEDBACK_RECIPIENT_EMAIL': FEEDBACK_RECIPIENT_EMAIL,
     }
     missing_email_settings = [
         name for name, value in required_email_settings.items()
@@ -366,11 +354,16 @@ if not DEBUG:
         raise ImproperlyConfigured(
             'Production email configuration must provide: ' + ', '.join(missing_email_settings) + '.'
         )
+    if EMAIL_BACKEND != 'django.core.mail.backends.smtp.EmailBackend':
+        raise ImproperlyConfigured('Production email must use Django SMTP EmailBackend.')
+    if EMAIL_HOST != 'smtp.gmail.com' or EMAIL_PORT != 587 or not EMAIL_USE_TLS or EMAIL_USE_SSL:
+        raise ImproperlyConfigured(
+            'Production Gmail SMTP must use smtp.gmail.com:587 with TLS enabled and SSL disabled.'
+        )
 
 # OAuth Configuration
 
 SOCIAL_AUTH_GOOGLE_OAUTH2_KEY = os.getenv('GOOGLE_CLIENT_ID', '')
-SOCIAL_AUTH_GOOGLE_OAUTH2_SECRET = os.getenv('GOOGLE_CLIENT_SECRET', '')
 
 # Rate Limiting
 REST_FRAMEWORK = {
@@ -397,8 +390,8 @@ REST_FRAMEWORK = {
     ],
 }
 
-# Development (simple)
-CORS_ALLOW_ALL_ORIGINS = _get_bool_env('CORS_ALLOW_ALL_ORIGINS', 'True')
+# Development may opt into open CORS; production defaults to an explicit allowlist.
+CORS_ALLOW_ALL_ORIGINS = _get_bool_env('CORS_ALLOW_ALL_ORIGINS', str(DEBUG))
 
 # Or more securely (recommended)
 CORS_ALLOWED_ORIGINS = _get_csv_env(
@@ -412,14 +405,28 @@ CSRF_TRUSTED_ORIGINS = _normalize_csrf_origins(
     )
 )
 if not DEBUG:
+    if not FRONTEND_URL.startswith('https://') or _looks_like_placeholder(FRONTEND_URL):
+        raise ImproperlyConfigured('FRONTEND_URL must be the actual HTTPS frontend origin in production.')
     required_origins = ('ALLOWED_HOSTS', 'CORS_ALLOWED_ORIGINS', 'CSRF_TRUSTED_ORIGINS')
     missing_origins = [name for name in required_origins if not os.getenv(name, '').strip()]
     if missing_origins:
         raise ImproperlyConfigured(
             'Production must explicitly configure ' + ', '.join(missing_origins) + '.'
         )
+    if any(
+        _looks_like_placeholder(value)
+        for values in (ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, CSRF_TRUSTED_ORIGINS)
+        for value in values
+    ):
+        raise ImproperlyConfigured('Production host and origin values must replace all placeholders.')
+    if any(not origin.startswith('https://') for origin in CORS_ALLOWED_ORIGINS):
+        raise ImproperlyConfigured('Production CORS_ALLOWED_ORIGINS must contain HTTPS origins only.')
     if _get_bool_env('CORS_ALLOW_ALL_ORIGINS', 'False'):
         raise ImproperlyConfigured('CORS_ALLOW_ALL_ORIGINS must be False when DEBUG=False.')
+    if '*' in ALLOWED_HOSTS:
+        raise ImproperlyConfigured('ALLOWED_HOSTS cannot contain * when DEBUG=False.')
+    if '*' in CORS_ALLOWED_ORIGINS or '*' in CSRF_TRUSTED_ORIGINS:
+        raise ImproperlyConfigured('Production CORS and CSRF origins must be explicitly allowlisted.')
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 SECURE_SSL_REDIRECT = not DEBUG

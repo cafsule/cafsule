@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 def send_feedback_notification(feedback):
     if settings.EMAIL_BACKEND.endswith('.console.EmailBackend'):
         raise ImproperlyConfigured(
-            'Configure an SMTP email backend before enabling feedback email delivery.'
+            'Configure a real email backend before enabling feedback email delivery.'
         )
 
     user = feedback.user

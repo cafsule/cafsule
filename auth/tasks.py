@@ -4,7 +4,7 @@ from celery import shared_task
 from django.conf import settings
 from django.core.mail import send_mail
 
-from main.email_utils import SMTP_DELIVERY_EXCEPTIONS, email_failure_category
+from main.email_utils import EMAIL_DELIVERY_EXCEPTIONS, email_failure_category
 
 from .models import User
 
@@ -34,7 +34,7 @@ def _send_email(subject, message, recipient, purpose, user_id):
             [recipient],
             fail_silently=False,
         )
-    except SMTP_DELIVERY_EXCEPTIONS as exc:
+    except EMAIL_DELIVERY_EXCEPTIONS as exc:
         logger.warning(
             '%s email delivery failed for user_id=%s: %s',
             purpose,
