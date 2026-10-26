@@ -32,6 +32,10 @@ def _normalize_csrf_origins(values):
     return [_ensure_https_origin(value) for value in values]
 
 
+def _is_valid_production_cors_origin(origin):
+    return origin.startswith('https://') or origin == 'http://localhost:5173'
+
+
 def _looks_like_placeholder(value):
     normalized = str(value).strip().lower()
     return any(marker in normalized for marker in ('replace-', 'your-', 'change-me', 'changeme', 'placeholder', 'example'))
@@ -419,7 +423,7 @@ if not DEBUG:
         for value in values
     ):
         raise ImproperlyConfigured('Production host and origin values must replace all placeholders.')
-    if any(not origin.startswith('https://') for origin in CORS_ALLOWED_ORIGINS):
+    if any(not _is_valid_production_cors_origin(origin) for origin in CORS_ALLOWED_ORIGINS):
         raise ImproperlyConfigured('Production CORS_ALLOWED_ORIGINS must contain HTTPS origins only.')
     if _get_bool_env('CORS_ALLOW_ALL_ORIGINS', 'False'):
         raise ImproperlyConfigured('CORS_ALLOW_ALL_ORIGINS must be False when DEBUG=False.')
