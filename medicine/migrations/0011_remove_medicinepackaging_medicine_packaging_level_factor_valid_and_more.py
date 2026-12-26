@@ -35,14 +35,14 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='medicinepackaging',
-            constraint=models.CheckConstraint(condition=models.Q(models.Q(('conversion_factor', 1), ('packaging_level', 'STRIP')), models.Q(models.Q(('packaging_level', 'STRIP'), _negated=True), ('conversion_factor__gte', 1)), _connector='OR'), name='medicine_packaging_level_factor_valid'),
+            constraint=models.CheckConstraint(check=models.Q(models.Q(('conversion_factor', 1), ('packaging_level', 'STRIP')), models.Q(models.Q(('packaging_level', 'STRIP'), _negated=True), ('conversion_factor__gte', 1)), _connector='OR'), name='medicine_packaging_level_factor_valid'),
         ),
         migrations.AddConstraint(
             model_name='medicinepackaging',
-            constraint=models.CheckConstraint(condition=models.Q(('packaging_level__in', ('CARTON', 'BOX', 'PACK', 'STRIP', 'BLISTER', 'BOTTLE', 'TUBE', 'VIAL', 'SACHET', 'JAR', 'AMPOULE', 'OTHER'))), name='medicine_packaging_level_valid'),
+            constraint=models.CheckConstraint(check=models.Q(('packaging_level__in', ('CARTON', 'BOX', 'PACK', 'STRIP', 'BLISTER', 'BOTTLE', 'TUBE', 'VIAL', 'SACHET', 'JAR', 'AMPOULE', 'OTHER'))), name='medicine_packaging_level_valid'),
         ),
         migrations.AddConstraint(
             model_name='medicinepackaging',
-            constraint=models.CheckConstraint(condition=models.Q(models.Q(('custom_name__gt', ''), ('packaging_level', 'OTHER')), models.Q(models.Q(('packaging_level', 'OTHER'), _negated=True), ('custom_name', '')), _connector='OR'), name='medicine_packaging_custom_name_valid'),
+            constraint=models.CheckConstraint(check=models.Q(models.Q(('custom_name__gt', ''), ('packaging_level', 'OTHER')), models.Q(models.Q(('packaging_level', 'OTHER'), _negated=True), ('custom_name', '')), _connector='OR'), name='medicine_packaging_custom_name_valid'),
         ),
     ]

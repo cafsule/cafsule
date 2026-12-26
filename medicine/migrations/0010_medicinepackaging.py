@@ -29,7 +29,7 @@ class Migration(migrations.Migration):
                 'db_table': 'medicine_packaging',
                 'ordering': ('medicine', 'packaging_level', 'gtin'),
                 'indexes': [models.Index(fields=['medicine', 'is_active'], name='medicine_pa_medicin_bd8612_idx')],
-                'constraints': [models.CheckConstraint(condition=models.Q(models.Q(('conversion_factor', 1), ('packaging_level', 'STRIP')), models.Q(('conversion_factor__gte', 1), ('packaging_level', 'PACK')), _connector='OR'), name='medicine_packaging_level_factor_valid'), models.CheckConstraint(condition=models.Q(('packaging_level__in', ('PACK', 'STRIP'))), name='medicine_packaging_level_valid')],
+                'constraints': [models.CheckConstraint(check=models.Q(models.Q(('conversion_factor', 1), ('packaging_level', 'STRIP')), models.Q(('conversion_factor__gte', 1), ('packaging_level', 'PACK')), _connector='OR'), name='medicine_packaging_level_factor_valid'), models.CheckConstraint(check=models.Q(('packaging_level__in', ('PACK', 'STRIP'))), name='medicine_packaging_level_valid')],
             },
         ),
     ]

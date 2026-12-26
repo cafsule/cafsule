@@ -29,7 +29,7 @@ class Migration(migrations.Migration):
             options={
                 'db_table': 'pharmacy_packaging_price',
                 'ordering': ('inventory_item', 'packaging'),
-                'constraints': [models.UniqueConstraint(fields=('inventory_item', 'packaging'), name='unique_inventory_packaging_price'), models.CheckConstraint(condition=models.Q(('selling_price__gte', 0)), name='packaging_price_non_negative')],
+                'constraints': [models.UniqueConstraint(fields=('inventory_item', 'packaging'), name='unique_inventory_packaging_price'), models.CheckConstraint(check=models.Q(('selling_price__gte', 0)), name='packaging_price_non_negative')],
             },
         ),
     ]

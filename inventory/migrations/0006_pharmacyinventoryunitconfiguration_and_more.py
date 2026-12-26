@@ -57,7 +57,7 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='pharmacypackagingprice',
-            constraint=models.CheckConstraint(condition=models.Q(models.Q(('packaging__isnull', False), ('unit_role', '')), models.Q(('packaging__isnull', True), ('unit_role__in', ('BASE', 'SUB_UNIT'))), _connector='OR'), name='inventory_packaging_price_target_valid'),
+            constraint=models.CheckConstraint(check=models.Q(models.Q(('packaging__isnull', False), ('unit_role', '')), models.Q(('packaging__isnull', True), ('unit_role__in', ('BASE', 'SUB_UNIT'))), _connector='OR'), name='inventory_packaging_price_target_valid'),
         ),
         migrations.AddField(
             model_name='pharmacyinventoryunitconfiguration',
@@ -76,11 +76,11 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='pharmacyinventoryunitconfiguration',
-            constraint=models.CheckConstraint(condition=models.Q(('base_unit_name__regex', '\\S')), name='inventory_unit_base_name_valid'),
+            constraint=models.CheckConstraint(check=models.Q(('base_unit_name__regex', '\\S')), name='inventory_unit_base_name_valid'),
         ),
         migrations.AddConstraint(
             model_name='pharmacyinventoryunitconfiguration',
-            constraint=models.CheckConstraint(condition=models.Q(models.Q(('sub_unit_name', ''), ('sub_units_per_base__isnull', True)), models.Q(('sub_unit_name__regex', '\\S'), ('sub_units_per_base__gte', 1)), _connector='OR'), name='inventory_unit_subunit_conversion_valid'),
+            constraint=models.CheckConstraint(check=models.Q(models.Q(('sub_unit_name', ''), ('sub_units_per_base__isnull', True)), models.Q(('sub_unit_name__regex', '\\S'), ('sub_units_per_base__gte', 1)), _connector='OR'), name='inventory_unit_subunit_conversion_valid'),
         ),
         migrations.AddConstraint(
             model_name='pharmacypackaginggtinmapping',
@@ -88,6 +88,6 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='pharmacypackaginggtinmapping',
-            constraint=models.CheckConstraint(condition=models.Q(('unit_role__in', ('BASE', 'SUB_UNIT'))), name='inventory_gtin_mapping_role_valid'),
+            constraint=models.CheckConstraint(check=models.Q(('unit_role__in', ('BASE', 'SUB_UNIT'))), name='inventory_gtin_mapping_role_valid'),
         ),
     ]

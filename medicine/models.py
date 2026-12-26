@@ -290,7 +290,7 @@ class MedicinePackaging(models.Model):
         ordering = ('medicine', 'packaging_level', 'gtin')
         constraints = [
             models.CheckConstraint(
-                condition=(
+                check=(
                     models.Q(packaging_level='STRIP', conversion_factor=1)
                     | (
                         ~models.Q(packaging_level='STRIP')
@@ -300,14 +300,14 @@ class MedicinePackaging(models.Model):
                 name='medicine_packaging_level_factor_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(packaging_level__in=(
+                check=models.Q(packaging_level__in=(
                     'CARTON', 'BOX', 'PACK', 'STRIP', 'BLISTER', 'BOTTLE',
                     'TUBE', 'VIAL', 'SACHET', 'JAR', 'AMPOULE', 'OTHER',
                 )),
                 name='medicine_packaging_level_valid',
             ),
             models.CheckConstraint(
-                condition=(
+                check=(
                     models.Q(packaging_level='OTHER', custom_name__gt='')
                     | (~models.Q(packaging_level='OTHER') & models.Q(custom_name=''))
                 ),

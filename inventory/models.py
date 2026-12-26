@@ -233,11 +233,11 @@ class PharmacyInventoryUnitConfiguration(models.Model):
         db_table = 'pharmacy_inventory_unit_configuration'
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(base_unit_name__regex=r'\S'),
+                check=models.Q(base_unit_name__regex=r'\S'),
                 name='inventory_unit_base_name_valid',
             ),
             models.CheckConstraint(
-                condition=(
+                check=(
                     models.Q(sub_unit_name='', sub_units_per_base__isnull=True)
                     | (
                         models.Q(sub_unit_name__regex=r'\S')
@@ -333,7 +333,7 @@ class PharmacyPackagingGTINMapping(models.Model):
                 name='unique_inventory_gtin_mapping',
             ),
             models.CheckConstraint(
-                condition=models.Q(unit_role__in=('BASE', 'SUB_UNIT')),
+                check=models.Q(unit_role__in=('BASE', 'SUB_UNIT')),
                 name='inventory_gtin_mapping_role_valid',
             ),
         ]
@@ -453,7 +453,7 @@ class PharmacyPackagingPrice(models.Model):
                 name='unique_inventory_unit_role_price',
             ),
             models.CheckConstraint(
-                condition=(
+                check=(
                     models.Q(packaging__isnull=False, unit_role='')
                     | models.Q(
                         packaging__isnull=True,
@@ -463,7 +463,7 @@ class PharmacyPackagingPrice(models.Model):
                 name='inventory_packaging_price_target_valid',
             ),
             models.CheckConstraint(
-                condition=models.Q(selling_price__gte=0),
+                check=models.Q(selling_price__gte=0),
                 name='packaging_price_non_negative',
             ),
         ]
