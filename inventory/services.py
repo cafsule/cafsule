@@ -19,14 +19,307 @@ from django.utils import timezone
 from decimal import Decimal
 
 from pharmacy.models import PharmacyBrand
-from sales.models import StockMovement, CustomerLedgerEntry
+from sales.models import Customer, StockMovement, CustomerLedgerEntry
 from .models import (
     InventoryBatch,
     PharmacyInventoryItem,
+    PharmacyInventoryUnitConfiguration,
+    PharmacyPackagingGTINMapping,
+    PharmacyPackagingPrice,
     CustomerReturn,
     InventoryHold,
     StockReconciliation,
 )
+
+
+class PharmacyGTINResolutionError(ValueError):
+    pass
+
+
+class DirectInventoryReceivingService:
+    """Receive pharmacy stock without creating a purchase order."""
+
+    @staticmethod
+    @transaction.atomic
+    def receive(
+        *,
+        inventory_item,
+        user,
+        quantity,
+        batch_number,
+        expiry_date,
+        cost_per_unit,
+        unit_role='',
+        gtin='',
+        notes='',
+    ):
+        inventory_item = PharmacyInventoryItem.objects.select_for_update().select_related(
+            'pharmacy',
+            'medicine',
+        ).get(pk=inventory_item.pk)
+        if inventory_item.status != 'ACTIVE':
+            raise ValueError('Stock can only be received for an active inventory item.')
+        if quantity <= 0:
+            raise ValueError('Receive quantity must be greater than zero.')
+        if expiry_date <= timezone.now().date():
+            raise ValueError('Expiry date must be in the future.')
+        if not batch_number or not batch_number.strip():
+            raise ValueError('Batch or lot number is required.')
+
+        configuration = PharmacyInventoryUnitConfiguration.objects.select_for_update().filter(
+            inventory_item=inventory_item,
+        ).first()
+        resolved_gtin = ''
+        if gtin:
+            if unit_role:
+                try:
+                    resolved = resolve_pharmacy_gtin(inventory_item.pharmacy, gtin)
+                except PharmacyGTINResolutionError as error:
+                    raise ValueError(str(error)) from error
+                if resolved['medicine'].pk != inventory_item.medicine_id:
+                    raise ValueError('The GTIN is associated with a different medicine.')
+                if resolved['configuration'] is not None and (
+                    resolved['configuration'].inventory_item_id != inventory_item.pk
+                ):
+                    raise ValueError('The GTIN is not mapped to this pharmacy inventory item.')
+                if unit_role != resolved['unit_role']:
+                    raise ValueError('The selected receiving unit does not match the GTIN mapping.')
+                resolved_gtin = resolved['gtin']
+            else:
+                resolved_gtin = resolve_inventory_gtin(
+                    inventory_item.pharmacy,
+                    inventory_item,
+                    gtin,
+                )
+
+        internal_quantity = quantity
+        sub_units_per_base = None
+        if unit_role:
+            if configuration is None:
+                raise ValueError('Configure inventory units before receiving by packaging role.')
+            if unit_role == 'SUB_UNIT':
+                if not configuration.sub_unit_name:
+                    raise ValueError('This inventory item has no configured sub-unit.')
+            elif unit_role == 'BASE':
+                if configuration.sub_unit_name:
+                    sub_units_per_base = configuration.sub_units_per_base
+                    internal_quantity *= sub_units_per_base
+            else:
+                raise ValueError('Select a valid BASE or SUB_UNIT receiving role.')
+        if internal_quantity > 2147483647:
+            raise ValueError('The converted internal receiving quantity is too large.')
+
+        from procurement.services import PurchaseService
+
+        internal_unit_cost = PurchaseService._internal_unit_cost(
+            external_cost=cost_per_unit,
+            unit_role=unit_role or 'SUB_UNIT',
+            sub_units_per_base=sub_units_per_base,
+        )
+        batch_number = batch_number.strip()
+        batch = InventoryBatch.objects.select_for_update().filter(
+            inventory_item=inventory_item,
+            batch_number=batch_number,
+        ).first()
+        if batch is not None:
+            if batch.expiry_date != expiry_date or batch.cost_per_unit != internal_unit_cost:
+                raise ValueError(
+                    'An existing batch with this lot number has a different expiry date or cost.'
+                )
+            batch.quantity += internal_quantity
+            batch.save(update_fields=('quantity', 'updated_at'))
+        else:
+            batch = InventoryBatch.objects.create(
+                inventory_item=inventory_item,
+                batch_number=batch_number,
+                quantity=internal_quantity,
+                expiry_date=expiry_date,
+                cost_per_unit=internal_unit_cost,
+            )
+
+        StockMovement.objects.create(
+            movement_type='RECEIVE',
+            pharmacy=inventory_item.pharmacy,
+            inventory_item=inventory_item,
+            batch=batch,
+            quantity_change=internal_quantity,
+            performed_by=user,
+            notes=(
+                f'Direct stock receipt; external quantity {quantity} '
+                f'{unit_role or "internal unit"}'
+                + (f'; GTIN {resolved_gtin}' if resolved_gtin else '')
+                + (f'; {notes.strip()}' if notes and notes.strip() else '')
+            ),
+        )
+        return batch
+
+
+def resolve_pharmacy_gtin(pharmacy, gtin):
+    """Resolve a shared or private GTIN for one pharmacy for operational use."""
+    from medicine.models import (
+        MedicinePackaging,
+        MedicinePackagingGTINSubmission,
+    )
+
+    normalized = MedicinePackaging.normalize_gtin(gtin)
+    if not MedicinePackaging.is_valid_gtin(normalized):
+        raise PharmacyGTINResolutionError(
+            'Enter a valid GTIN-8, GTIN-12, GTIN-13, or GTIN-14 including its check digit.'
+        )
+
+    if MedicinePackagingGTINSubmission.objects.filter(
+        gtin=normalized,
+        pharmacy=pharmacy,
+        local_use_status='BLOCKED',
+    ).exists():
+        raise PharmacyGTINResolutionError('This GTIN is blocked for local use at this pharmacy.')
+
+    packaging = MedicinePackaging.objects.select_related('medicine').filter(
+        gtin=normalized,
+        is_active=True,
+    ).first()
+
+    if packaging is not None:
+        mapping = PharmacyPackagingGTINMapping.objects.select_related(
+            'configuration',
+            'configuration__inventory_item',
+            'configuration__inventory_item__medicine',
+        ).filter(
+            configuration__inventory_item__pharmacy=pharmacy,
+            configuration__inventory_item__medicine_id=packaging.medicine_id,
+            packaging=packaging,
+            is_active=True,
+        ).first()
+        if mapping is not None:
+            return {
+                'source': 'SHARED',
+                'gtin': normalized,
+                'medicine': packaging.medicine,
+                'packaging': packaging,
+                'mapping': mapping,
+                'configuration': mapping.configuration,
+                'unit_role': mapping.unit_role,
+                'submission': None,
+            }
+
+        simple_inventory_item = PharmacyInventoryItem.objects.filter(
+            pharmacy=pharmacy,
+            medicine=packaging.medicine,
+        ).first()
+        if (
+            simple_inventory_item is not None
+            and not PharmacyInventoryUnitConfiguration.objects.filter(
+                inventory_item=simple_inventory_item,
+            ).exists()
+        ):
+            return {
+                'source': 'SHARED',
+                'gtin': normalized,
+                'medicine': packaging.medicine,
+                'packaging': packaging,
+                'mapping': None,
+                'configuration': None,
+                'unit_role': '',
+                'submission': None,
+            }
+
+    private_submission = MedicinePackagingGTINSubmission.objects.select_related(
+        'medicine',
+        'pharmacy',
+    ).filter(
+        gtin=normalized,
+        pharmacy=pharmacy,
+        local_use_status='ACTIVE',
+        status__in=('PENDING', 'REJECTED', 'APPROVED'),
+    ).first()
+
+    if private_submission is None:
+        raise PharmacyGTINResolutionError(
+            'No active shared or private GTIN was found for this pharmacy.'
+        )
+
+    if packaging is not None and private_submission.medicine_id != packaging.medicine_id:
+        raise PharmacyGTINResolutionError(
+            'This GTIN cannot be associated with a different medicine.'
+        )
+
+    inventory_item = PharmacyInventoryItem.objects.filter(
+        pharmacy=pharmacy,
+        medicine=private_submission.medicine,
+    ).first()
+    configuration = getattr(inventory_item, 'unit_configuration', None) if inventory_item else None
+
+    return {
+        'source': 'PRIVATE',
+        'gtin': normalized,
+        'medicine': private_submission.medicine,
+        'packaging': None,
+        'mapping': None,
+        'configuration': configuration,
+        'unit_role': private_submission.intended_unit_role,
+        'submission': private_submission,
+    }
+
+
+def resolve_inventory_gtin(pharmacy, inventory_item, gtin):
+    """Validate a GTIN for medicine identity without applying unit conversion."""
+    from medicine.models import MedicinePackaging, MedicinePackagingGTINSubmission
+
+    normalized = MedicinePackaging.normalize_gtin(gtin)
+    if not MedicinePackaging.is_valid_gtin(normalized):
+        raise PharmacyGTINResolutionError(
+            'Enter a valid GTIN-8, GTIN-12, GTIN-13, or GTIN-14 including its check digit.'
+        )
+
+    if MedicinePackagingGTINSubmission.objects.filter(
+        gtin=normalized,
+        pharmacy=pharmacy,
+        local_use_status='BLOCKED',
+    ).exists():
+        raise PharmacyGTINResolutionError('This GTIN is blocked for local use at this pharmacy.')
+
+    packaging = MedicinePackaging.objects.filter(
+        gtin=normalized,
+        is_active=True,
+    ).first()
+    private_submission = MedicinePackagingGTINSubmission.objects.filter(
+        gtin=normalized,
+        pharmacy=pharmacy,
+        local_use_status='ACTIVE',
+        status__in=('PENDING', 'REJECTED', 'APPROVED'),
+    ).first()
+
+    if packaging is None and private_submission is None:
+        raise PharmacyGTINResolutionError(
+            'No active shared or private GTIN was found for this pharmacy.'
+        )
+    if (
+        packaging is not None
+        and private_submission is not None
+        and packaging.medicine_id != private_submission.medicine_id
+    ):
+        raise PharmacyGTINResolutionError(
+            'This GTIN cannot be associated with a different medicine.'
+        )
+
+    medicine_id = packaging.medicine_id if packaging is not None else private_submission.medicine_id
+    if medicine_id != inventory_item.medicine_id:
+        raise PharmacyGTINResolutionError(
+            'The GTIN is associated with a different medicine.'
+        )
+
+    if packaging is not None:
+        mapped_item_id = PharmacyPackagingGTINMapping.objects.filter(
+            packaging=packaging,
+            is_active=True,
+            configuration__inventory_item__pharmacy=pharmacy,
+        ).values_list('configuration__inventory_item_id', flat=True).first()
+        if mapped_item_id is not None and mapped_item_id != inventory_item.pk:
+            raise PharmacyGTINResolutionError(
+                'The GTIN is mapped to a different inventory item at this pharmacy.'
+            )
+
+    return normalized
 
 
 class InventoryPublicationService:
@@ -530,7 +823,23 @@ class CustomerReturnService:
         if quantity_returned > remaining_quantity:
             raise ValueError(f"Cannot return {quantity_returned}; only {remaining_quantity} units remain returnable")
 
-        allocation = locked_sale_item.batch_allocations_rel.filter(quantity__gte=quantity_returned).first()
+        internal_quantity_returned = locked_sale_item.internal_quantity_for(quantity_returned)
+        allocations = locked_sale_item.batch_allocations_rel.select_for_update().order_by('created_at')
+        allocation = None
+        for candidate in allocations:
+            prior_batch_returns = CustomerReturn.objects.select_for_update().filter(
+                sale_item=locked_sale_item,
+                batch_id=candidate.batch_id,
+                status__in=['PENDING_REVIEW', 'APPROVED', 'COMPLETED'],
+            )
+            returned_from_batch = sum(
+                record.internal_quantity_returned or record.quantity_returned
+                for record in prior_batch_returns
+            )
+            available_from_batch = candidate.quantity - returned_from_batch
+            if available_from_batch >= internal_quantity_returned:
+                allocation = candidate
+                break
         if allocation is None:
             raise ValueError('The requested return spans multiple batches and must be submitted per batch.')
         
@@ -542,6 +851,7 @@ class CustomerReturnService:
             inventory_item=sale_item.inventory_item,
             batch_id=allocation.batch_id,
             quantity_returned=quantity_returned,
+            internal_quantity_returned=internal_quantity_returned,
             condition=condition,
             reason=reason,
             notes=notes,
@@ -588,6 +898,36 @@ class CustomerReturnService:
         ).get(pk=return_record.pk)
         if return_record.status != 'APPROVED':
             raise ValueError(f"Can only process APPROVED returns")
+
+        customer = return_record.sale.customer
+        customer_balance_before = None
+        return_credit_amount = Decimal('0.00')
+        if customer and return_record.sale.payment_method == 'DEBT':
+            customer = Customer.objects.select_for_update().get(pk=customer.pk)
+            item_value = (
+                Decimal(str(return_record.sale_item.unit_price))
+                * return_record.quantity_returned
+            )
+            if return_record.sale_item.quantity:
+                item_value -= (
+                    Decimal(str(return_record.sale_item.line_discount))
+                    * return_record.quantity_returned
+                    / return_record.sale_item.quantity
+                )
+            if item_value > Decimal('0.00'):
+                customer_balance_before = Customer.initialize_ledger(
+                    customer.pk,
+                    user,
+                )
+                return_credit_amount = min(
+                    item_value,
+                    customer_balance_before,
+                )
+
+        internal_quantity = (
+            return_record.internal_quantity_returned
+            or return_record.quantity_returned
+        )
         
         movements = []
         
@@ -595,7 +935,7 @@ class CustomerReturnService:
         if return_record.condition == 'SELLABLE':
             # Increase sellable stock
             batch = InventoryBatch.objects.select_for_update().get(pk=return_record.batch_id)
-            batch.quantity += return_record.quantity_returned
+            batch.quantity += internal_quantity
             batch.save(update_fields=['quantity', 'updated_at'])
             
             movement = StockMovement.objects.create(
@@ -603,7 +943,7 @@ class CustomerReturnService:
                 pharmacy=return_record.pharmacy,
                 inventory_item=return_record.inventory_item,
                 batch=batch,
-                quantity_change=return_record.quantity_returned,
+                quantity_change=internal_quantity,
                 reason='CUSTOMER_RETURN',
                 performed_by=user,
                 reference_type='CUSTOMER_RETURN',
@@ -623,7 +963,7 @@ class CustomerReturnService:
                 pharmacy=return_record.pharmacy,
                 inventory_item=return_record.inventory_item,
                 batch=batch,
-                quantity_change=-return_record.quantity_returned,
+                quantity_change=-internal_quantity,
                 reason='CUSTOMER_RETURN',
                 performed_by=user,
                 reference_type='CUSTOMER_RETURN',
@@ -639,7 +979,7 @@ class CustomerReturnService:
                 batch=return_record.batch,
                 pharmacy=return_record.pharmacy,
                 inventory_item=return_record.inventory_item,
-                quantity=return_record.quantity_returned,
+                quantity=internal_quantity,
                 reason='CUSTOMER_RETURN_INSPECTION',
                 initiated_by=user,
                 reference_type='CUSTOMER_RETURN',
@@ -648,7 +988,7 @@ class CustomerReturnService:
             
             # Lock batch and reduce quantity
             batch = InventoryBatch.objects.select_for_update().get(pk=return_record.batch_id)
-            batch.quantity -= return_record.quantity_returned
+            batch.quantity -= internal_quantity
             batch.save(update_fields=['quantity', 'updated_at'])
             
             movement = StockMovement.objects.create(
@@ -656,7 +996,7 @@ class CustomerReturnService:
                 pharmacy=return_record.pharmacy,
                 inventory_item=return_record.inventory_item,
                 batch=batch,
-                quantity_change=-return_record.quantity_returned,
+                quantity_change=-internal_quantity,
                 reason='CUSTOMER_RETURN',
                 performed_by=user,
                 reference_type='INVENTORY_HOLD',
@@ -669,29 +1009,21 @@ class CustomerReturnService:
         return_record.status = 'COMPLETED'
         return_record.save(update_fields=['status', 'disposition'])
 
-        customer = return_record.sale.customer
-        if customer and return_record.sale.payment_method == 'DEBT':
-            customer = customer.__class__.objects.select_for_update().get(pk=customer.pk)
-            item_value = Decimal(str(return_record.sale_item.unit_price)) * return_record.quantity_returned
-            if return_record.sale_item.quantity:
-                item_value -= (
-                    Decimal(str(return_record.sale_item.line_discount))
-                    * return_record.quantity_returned
-                    / return_record.sale_item.quantity
-                )
-            credit_amount = min(max(item_value, Decimal('0.00')), customer.outstanding_balance)
-            if credit_amount > Decimal('0.00'):
-                CustomerLedgerEntry.objects.create(
-                    customer=customer,
-                    pharmacy=return_record.pharmacy,
-                    sale=return_record.sale,
-                    entry_type='RETURN',
-                    amount=credit_amount,
-                    description=f'Customer return for {return_record.sale.receipt_number}',
-                    notes=return_record.notes,
-                    balance_after=max(Decimal('0.00'), customer.outstanding_balance - credit_amount),
-                    created_by=user,
-                )
+        if customer_balance_before is not None and return_credit_amount > Decimal('0.00'):
+            CustomerLedgerEntry.objects.create(
+                customer=customer,
+                pharmacy=return_record.pharmacy,
+                sale=return_record.sale,
+                entry_type='RETURN',
+                amount=return_credit_amount,
+                description=f'Customer return for {return_record.sale.receipt_number}',
+                notes=return_record.notes,
+                balance_after=max(
+                    Decimal('0.00'),
+                    customer_balance_before - return_credit_amount,
+                ),
+                created_by=user,
+            )
         
         return return_record, movements
 

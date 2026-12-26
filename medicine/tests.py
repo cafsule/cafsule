@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from django.db import IntegrityError, connections, transaction
+from django.core.exceptions import ValidationError
 from django.test import TestCase, TransactionTestCase
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -22,11 +23,248 @@ from rest_framework import status
 from datetime import date, timedelta
 from decimal import Decimal
 
-from medicine.models import Medicine
+from medicine.models import Medicine, MedicinePackaging
 from inventory.models import PharmacyInventoryItem, InventoryBatch
 from pharmacy.models import PharmacyBrand, PharmacyMembership
 
 User = get_user_model()
+
+
+class MedicinePackagingModelTests(TestCase):
+    @staticmethod
+    def make_gtin(body):
+        weighted_sum = sum(
+            int(digit) * (3 if index % 2 == 0 else 1)
+            for index, digit in enumerate(reversed(body))
+        )
+        return f'{body}{(10 - weighted_sum % 10) % 10}'
+
+    def make_medicine(self, suffix):
+        return Medicine.objects.create(
+            generic_name=f'Packaging Test Medicine {suffix}',
+            strength='500mg',
+            dosage_form='TABLET',
+        )
+
+    def make_packaging(self, medicine, gtin_body, level='PACK', factor=10):
+        return MedicinePackaging.objects.create(
+            medicine=medicine,
+            gtin=self.make_gtin(gtin_body),
+            packaging_level=level,
+            conversion_factor=factor,
+        )
+
+    def test_creates_pack_packaging(self):
+        medicine = self.make_medicine('Pack')
+
+        packaging = self.make_packaging(medicine, '012345678901', factor=10)
+
+        self.assertEqual(packaging.packaging_level, 'PACK')
+        self.assertEqual(packaging.conversion_factor, 10)
+
+    def test_creates_strip_packaging_with_base_conversion(self):
+        medicine = self.make_medicine('Strip')
+
+        packaging = self.make_packaging(
+            medicine, '1234567', level='STRIP', factor=1,
+        )
+
+        self.assertEqual(packaging.packaging_level, 'STRIP')
+        self.assertEqual(packaging.conversion_factor, 1)
+
+    def test_one_medicine_can_have_multiple_gtins(self):
+        medicine = self.make_medicine('Multiple')
+
+        pack = self.make_packaging(medicine, '012345678901', factor=10)
+        strip = self.make_packaging(
+            medicine, '1234567', level='STRIP', factor=1,
+        )
+
+        self.assertEqual(medicine.packagings.count(), 2)
+        self.assertNotEqual(pack.gtin, strip.gtin)
+
+    def test_duplicate_gtin_is_rejected_across_medicines_by_database(self):
+        first_medicine = self.make_medicine('First')
+        second_medicine = self.make_medicine('Second')
+        gtin = self.make_gtin('012345678901')
+        self.make_packaging(first_medicine, '012345678901')
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MedicinePackaging.objects.bulk_create([
+                    MedicinePackaging(
+                        medicine=second_medicine,
+                        gtin=gtin,
+                        packaging_level='PACK',
+                        conversion_factor=10,
+                    )
+                ])
+
+    def test_rejects_invalid_gtin_length(self):
+        medicine = self.make_medicine('Bad Length')
+
+        with self.assertRaises(ValidationError):
+            self.make_packaging(medicine, '123456')
+
+    def test_rejects_invalid_gtin_check_digit(self):
+        medicine = self.make_medicine('Bad Check Digit')
+        valid_gtin = self.make_gtin('012345678901')
+        invalid_gtin = f'{valid_gtin[:-1]}{(int(valid_gtin[-1]) + 1) % 10}'
+
+        with self.assertRaises(ValidationError):
+            MedicinePackaging.objects.create(
+                medicine=medicine,
+                gtin=invalid_gtin,
+                packaging_level='PACK',
+                conversion_factor=10,
+            )
+
+    def test_preserves_leading_zeroes(self):
+        medicine = self.make_medicine('Leading Zero')
+        gtin = self.make_gtin('012345678901')
+        formatted_gtin = f'{gtin[:3]}-{gtin[3:]}'
+
+        packaging = MedicinePackaging.objects.create(
+            medicine=medicine,
+            gtin=f'  {formatted_gtin}  ',
+            packaging_level='PACK',
+            conversion_factor=10,
+        )
+
+        self.assertEqual(packaging.gtin, gtin)
+        self.assertTrue(packaging.gtin.startswith('0'))
+
+    def test_conversion_factor_must_be_positive(self):
+        medicine = self.make_medicine('Nonpositive')
+
+        with self.assertRaises(ValidationError):
+            self.make_packaging(medicine, '012345678901', factor=0)
+
+    def test_strip_conversion_factor_must_equal_one(self):
+        medicine = self.make_medicine('Strip Factor')
+
+        with self.assertRaises(ValidationError):
+            self.make_packaging(
+                medicine, '1234567', level='STRIP', factor=2,
+            )
+
+    def test_pack_conversion_factor_is_configurable(self):
+        medicine = self.make_medicine('Configurable')
+
+        first = self.make_packaging(medicine, '012345678901', factor=10)
+        second = self.make_packaging(medicine, '123456789012', factor=24)
+
+        self.assertEqual(first.conversion_factor, 10)
+        self.assertEqual(second.conversion_factor, 24)
+
+    def test_all_supported_packaging_types_are_available(self):
+        supported_types = {
+            value for value, _ in MedicinePackaging.PACKAGING_LEVEL_CHOICES
+        }
+        self.assertEqual(supported_types, {
+            'CARTON', 'BOX', 'PACK', 'STRIP', 'BLISTER', 'BOTTLE',
+            'TUBE', 'VIAL', 'SACHET', 'JAR', 'AMPOULE', 'OTHER',
+        })
+
+        medicine = self.make_medicine('All Packaging Types')
+        for index, packaging_level in enumerate(sorted(supported_types)):
+            with self.subTest(packaging_level=packaging_level):
+                MedicinePackaging.objects.create(
+                    medicine=medicine,
+                    gtin=self.make_gtin(f'{index + 200000000000:012d}'),
+                    packaging_level=packaging_level,
+                    custom_name='Custom format' if packaging_level == 'OTHER' else '',
+                    conversion_factor=1,
+                )
+
+        self.assertEqual(medicine.packagings.count(), len(supported_types))
+
+    def test_other_packaging_requires_a_custom_name(self):
+        medicine = self.make_medicine('Other Without Name')
+
+        with self.assertRaises(ValidationError):
+            MedicinePackaging.objects.create(
+                medicine=medicine,
+                packaging_level='OTHER',
+                conversion_factor=1,
+            )
+
+    def test_gtin_is_optional_and_blank_values_normalize_to_null(self):
+        medicine = self.make_medicine('Optional GTIN')
+
+        first = MedicinePackaging.objects.create(
+            medicine=medicine,
+            packaging_level='BOTTLE',
+            conversion_factor=1,
+        )
+        second = MedicinePackaging.objects.create(
+            medicine=medicine,
+            gtin='',
+            packaging_level='CARTON',
+            conversion_factor=24,
+        )
+
+        self.assertIsNone(first.gtin)
+        self.assertIsNone(second.gtin)
+
+    def test_bottle_only_medicine_uses_one_base_unit(self):
+        medicine = self.make_medicine('Bottle Only')
+
+        bottle = MedicinePackaging.objects.create(
+            medicine=medicine,
+            packaging_level='BOTTLE',
+            conversion_factor=1,
+        )
+
+        self.assertEqual(medicine.packagings.count(), 1)
+        self.assertEqual(bottle.conversion_factor, 1)
+
+    def test_carton_of_bottles_converts_to_bottle_base_units(self):
+        medicine = self.make_medicine('Carton of Bottles')
+
+        bottle = MedicinePackaging.objects.create(
+            medicine=medicine,
+            packaging_level='BOTTLE',
+            conversion_factor=1,
+        )
+        carton = MedicinePackaging.objects.create(
+            medicine=medicine,
+            packaging_level='CARTON',
+            conversion_factor=24,
+        )
+
+        self.assertEqual(bottle.conversion_factor, 1)
+        self.assertEqual(carton.conversion_factor, 24)
+
+    def test_carton_can_represent_multiple_packs_without_parent_link(self):
+        medicine = self.make_medicine('Carton of Packs')
+
+        pack = MedicinePackaging.objects.create(
+            medicine=medicine,
+            packaging_level='PACK',
+            conversion_factor=10,
+        )
+        carton = MedicinePackaging.objects.create(
+            medicine=medicine,
+            packaging_level='CARTON',
+            conversion_factor=100,
+        )
+
+        self.assertEqual(pack.conversion_factor, 10)
+        self.assertEqual(carton.conversion_factor, 100)
+
+    def test_existing_pack_and_strip_records_remain_valid(self):
+        medicine = self.make_medicine('Existing Levels')
+
+        pack = self.make_packaging(medicine, '012345678901', factor=10)
+        strip = self.make_packaging(
+            medicine, '1234567', level='STRIP', factor=1,
+        )
+
+        self.assertEqual(pack.packaging_level, 'PACK')
+        self.assertEqual(pack.conversion_factor, 10)
+        self.assertEqual(strip.packaging_level, 'STRIP')
+        self.assertEqual(strip.conversion_factor, 1)
 
 
 class MedicineCreationTests(TestCase):

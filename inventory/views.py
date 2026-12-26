@@ -2,20 +2,26 @@
 Pharmacy Inventory ViewSets and Views
 """
 
-from rest_framework import viewsets, status, permissions
+from rest_framework import viewsets, status, permissions, serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.exceptions import PermissionDenied, NotFound
 from django.shortcuts import get_object_or_404
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 
 from .models import (
     PharmacyInventoryItem, InventoryBatch, CustomerReturn,
-    InventoryHold, StockReconciliation
+    InventoryHold, StockReconciliation, PharmacyInventoryUnitConfiguration,
+    PharmacyPackagingGTINMapping, PharmacyPackagingPrice
 )
 from .serializers import (
     PharmacyInventoryListSerializer, PharmacyInventoryDetailSerializer,
     PharmacyInventoryCreateSerializer, PharmacyInventoryUpdateSerializer,
+    PharmacyInventoryUnitConfigurationSerializer,
+    PharmacyPackagingGTINMappingSerializer,
+    PharmacyPackagingPriceSerializer, DirectInventoryReceiveSerializer,
     InventoryBatchListSerializer, InventoryBatchCreateSerializer,
     PublishInventorySerializer, CustomerReturnListSerializer,
     CustomerReturnDetailSerializer, CustomerReturnInitiateSerializer,
@@ -28,13 +34,279 @@ from .serializers import (
     PublicInventorySerializer
 )
 from .services import (
+    resolve_pharmacy_gtin, PharmacyGTINResolutionError,
     StockAdjustmentService, DamageService, ExpiryService, LossService,
-    CustomerReturnService, StockReconciliationService, InventoryPublicationService
+    CustomerReturnService, StockReconciliationService, InventoryPublicationService,
+    DirectInventoryReceivingService,
 )
 from auth.permissions import (
     CanAdjustStock, CanReconcileStock, CanProcessReturns
 )
 from medicine.permissions import CanManagePharmacyInventory, CanPublishInventory
+from pharmacy.models import PharmacyBrand, PharmacyMembership
+from medicine.models import MedicinePackaging, MedicinePackagingGTINSubmission
+
+
+def _manageable_inventory_items(user):
+    items = PharmacyInventoryItem.objects.all()
+    if user.role in ('SUPER_ADMIN', 'PLATFORM_ADMIN'):
+        return items
+    if user.role == 'PHARMACY_OWNER':
+        return items.filter(pharmacy__owner=user)
+    pharmacy_ids = PharmacyMembership.objects.filter(
+        user=user,
+        status='APPROVED',
+    ).values_list('pharmacy_id', flat=True)
+    return items.filter(pharmacy_id__in=pharmacy_ids)
+
+
+class CanManageInventoryUnitConfiguration(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return CanManagePharmacyInventory().has_permission(request, view)
+
+    def has_object_permission(self, request, view, obj):
+        if isinstance(obj, PharmacyInventoryUnitConfiguration):
+            inventory_item = obj.inventory_item
+        elif isinstance(obj, PharmacyPackagingGTINMapping):
+            inventory_item = obj.configuration.inventory_item
+        else:
+            inventory_item = obj
+        return CanManagePharmacyInventory().has_object_permission(
+            request,
+            view,
+            inventory_item,
+        )
+
+
+class PharmacyInventoryUnitConfigurationViewSet(viewsets.ModelViewSet):
+    serializer_class = PharmacyInventoryUnitConfigurationSerializer
+    permission_classes = [permissions.IsAuthenticated, CanManageInventoryUnitConfiguration]
+
+    def get_queryset(self):
+        return PharmacyInventoryUnitConfiguration.objects.filter(
+            inventory_item__in=_manageable_inventory_items(self.request.user)
+        ).select_related('inventory_item', 'inventory_item__medicine', 'inventory_item__pharmacy')
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        child_serializer = getattr(serializer, 'child', serializer)
+        item_field = child_serializer.fields.get('inventory_item_id')
+        if item_field is not None:
+            item_field.queryset = _manageable_inventory_items(self.request.user)
+        return serializer
+
+    def perform_create(self, serializer):
+        self.check_object_permissions(
+            self.request,
+            serializer.validated_data['inventory_item'],
+        )
+        serializer.save()
+
+
+class PharmacyPackagingGTINMappingViewSet(viewsets.ModelViewSet):
+    serializer_class = PharmacyPackagingGTINMappingSerializer
+    permission_classes = [permissions.IsAuthenticated, CanManageInventoryUnitConfiguration]
+
+    def get_queryset(self):
+        return PharmacyPackagingGTINMapping.objects.filter(
+            configuration__inventory_item__in=_manageable_inventory_items(
+                self.request.user
+            )
+        ).select_related(
+            'configuration',
+            'configuration__inventory_item',
+            'configuration__inventory_item__pharmacy',
+            'packaging',
+        )
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        child_serializer = getattr(serializer, 'child', serializer)
+        configuration_field = child_serializer.fields.get('configuration_id')
+        if configuration_field is not None:
+            configuration_field.queryset = PharmacyInventoryUnitConfiguration.objects.filter(
+                inventory_item__in=_manageable_inventory_items(self.request.user)
+            )
+        return serializer
+
+    def perform_create(self, serializer):
+        self.check_object_permissions(
+            self.request,
+            serializer.validated_data['configuration'],
+        )
+        serializer.save()
+
+    @action(detail=False, methods=('get',), url_path='lookup')
+    def lookup(self, request):
+        submitted_gtin = request.query_params.get('gtin', '')
+        pharmacy = self._resolve_pharmacy(request)
+        try:
+            resolved = resolve_pharmacy_gtin(pharmacy, submitted_gtin)
+        except PharmacyGTINResolutionError as error:
+            message = str(error)
+            if 'valid GTIN' in message:
+                raise serializers.ValidationError({'gtin': message})
+            raise NotFound(message)
+
+        medicine = resolved['medicine']
+        configuration = resolved['configuration']
+        inventory_item = (
+            configuration.inventory_item
+            if configuration is not None
+            else PharmacyInventoryItem.objects.filter(
+                pharmacy=pharmacy,
+                medicine=medicine,
+            ).first()
+        )
+        inventory_response = None
+        selling_prices = {'BASE': None, 'SUB_UNIT': None}
+        if inventory_item is not None:
+            inventory_response = {
+                'id': str(inventory_item.pk),
+                'status': inventory_item.status,
+                'selling_price': str(inventory_item.selling_price),
+                'total_quantity': inventory_item.total_quantity,
+            }
+            if configuration is not None:
+                selling_prices.update(dict(
+                    PharmacyPackagingPrice.objects.filter(
+                        inventory_item=inventory_item,
+                        packaging__isnull=True,
+                        unit_role__in=('BASE', 'SUB_UNIT'),
+                        is_active=True,
+                    ).values_list('unit_role', 'selling_price')
+                ))
+                selling_prices = {
+                    role: str(price) if price is not None else None
+                    for role, price in selling_prices.items()
+                }
+        if resolved['source'] == 'SHARED':
+            packaging = resolved['packaging']
+            packaging_response = {
+                'id': str(packaging.pk),
+                'packaging_level': packaging.packaging_level,
+                'custom_name': packaging.custom_name,
+            }
+            private_fields = {}
+        else:
+            submission = resolved['submission']
+            packaging_response = {
+                'id': str(submission.pk),
+                'packaging_level': 'OTHER',
+                'custom_name': submission.packaging_description,
+                'private': True,
+            }
+            private_fields = {
+                'private_submission_id': str(submission.pk),
+                'submission_status': submission.status,
+                'local_use_status': submission.local_use_status,
+            }
+
+        return Response({
+            'medicine': {
+                'id': str(medicine.pk),
+                'generic_name': medicine.generic_name,
+                'brand_name': medicine.brand_name,
+                'strength': medicine.strength,
+                'dosage_form': medicine.dosage_form,
+                'display_name': medicine.get_display_name(),
+            },
+            'gtin': resolved['gtin'],
+            'packaging': packaging_response,
+            'source': resolved['source'],
+            **private_fields,
+            'inventory_item': inventory_response,
+            'selling_prices': selling_prices,
+            'unit_role': resolved['unit_role'],
+            'base_unit_name': configuration.base_unit_name if configuration else None,
+            'sub_unit_name': (
+                configuration.sub_unit_name
+                if configuration and configuration.sub_unit_name
+                else None
+            ),
+            'sub_units_per_base': (
+                configuration.sub_units_per_base
+                if configuration and configuration.sub_unit_name
+                else None
+            ),
+        })
+
+    @staticmethod
+    def _resolve_pharmacy(request):
+        user = request.user
+        pharmacy_id = request.query_params.get('pharmacy_id')
+        platform_roles = {'SUPER_ADMIN', 'PLATFORM_ADMIN'}
+        if pharmacy_id:
+            try:
+                pharmacy_id = PharmacyBrand._meta.pk.to_python(pharmacy_id)
+            except (DjangoValidationError, TypeError, ValueError) as error:
+                raise serializers.ValidationError({
+                    'pharmacy_id': 'Enter a valid pharmacy identifier.'
+                }) from error
+
+        if user.role in platform_roles:
+            if not pharmacy_id:
+                raise serializers.ValidationError({
+                    'pharmacy_id': 'This field is required for platform administrators.'
+                })
+            return get_object_or_404(PharmacyBrand, pk=pharmacy_id)
+
+        if user.role == 'PHARMACY_OWNER':
+            pharmacy = getattr(user, 'owned_pharmacy_brand', None)
+            if pharmacy is None:
+                raise PermissionDenied('You do not own a pharmacy.')
+            if pharmacy_id and pharmacy.pk != pharmacy_id:
+                raise PermissionDenied('You are not authorized for this pharmacy.')
+            return pharmacy
+
+        memberships = PharmacyMembership.objects.filter(
+            user=user,
+            status='APPROVED',
+        ).select_related('pharmacy')
+        if pharmacy_id:
+            membership = memberships.filter(pharmacy_id=pharmacy_id).first()
+            if membership is None:
+                raise PermissionDenied('You are not authorized for this pharmacy.')
+            return membership.pharmacy
+
+        count = memberships.count()
+        if count == 0:
+            raise PermissionDenied('You do not have an approved pharmacy membership.')
+        if count > 1:
+            raise serializers.ValidationError({
+                'pharmacy_id': (
+                    'Select a pharmacy_id because you have access to multiple pharmacies.'
+                )
+            })
+        return memberships.get().pharmacy
+
+
+class PharmacyPackagingPriceViewSet(viewsets.ModelViewSet):
+    serializer_class = PharmacyPackagingPriceSerializer
+    permission_classes = [permissions.IsAuthenticated, CanManageInventoryUnitConfiguration]
+
+    def get_queryset(self):
+        queryset = PharmacyPackagingPrice.objects.filter(
+            inventory_item__in=_manageable_inventory_items(self.request.user),
+            packaging__isnull=True,
+        ).select_related('inventory_item', 'inventory_item__pharmacy')
+        inventory_item_id = self.request.query_params.get('inventory_item_id')
+        if inventory_item_id:
+            queryset = queryset.filter(inventory_item_id=inventory_item_id)
+        return queryset
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        child_serializer = getattr(serializer, 'child', serializer)
+        item_field = child_serializer.fields.get('inventory_item_id')
+        if item_field is not None:
+            item_field.queryset = _manageable_inventory_items(self.request.user)
+        return serializer
+
+    def perform_create(self, serializer):
+        inventory_item = serializer.validated_data['inventory_item']
+        self.check_object_permissions(self.request, inventory_item)
+        serializer.save(packaging=None)
 
 
 class PharmacyInventoryViewSet(viewsets.ModelViewSet):
@@ -81,6 +353,16 @@ class PharmacyInventoryViewSet(viewsets.ModelViewSet):
             qs = PharmacyInventoryItem.objects.filter(
                 pharmacy_id__in=memberships
             ).select_related('pharmacy', 'medicine')
+
+        qs = qs.prefetch_related(
+            'medicine__packagings',
+            Prefetch(
+                'pharmacy__medicine_packaging_gtin_submissions',
+                queryset=MedicinePackagingGTINSubmission.objects.filter(
+                    local_use_status='ACTIVE',
+                ).only('pharmacy_id', 'medicine_id', 'gtin', 'local_use_status'),
+            ),
+        )
 
         pharmacy_id = self.request.query_params.get('pharmacy')
         if pharmacy_id and user.role in ('SUPER_ADMIN', 'PLATFORM_ADMIN'):
@@ -203,6 +485,25 @@ class InventoryBatchViewSet(viewsets.ModelViewSet):
             **serializer.validated_data
         )
         return Response(InventoryBatchListSerializer(batch).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=('post',), url_path='direct-receive')
+    @transaction.atomic
+    def direct_receive(self, request):
+        serializer = DirectInventoryReceiveSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        inventory_item = serializer.validated_data['inventory_item']
+        self.check_object_permissions(request, inventory_item)
+        try:
+            batch = DirectInventoryReceivingService.receive(
+                **serializer.validated_data,
+                user=request.user,
+            )
+        except ValueError as error:
+            raise serializers.ValidationError({'detail': str(error)}) from error
+        return Response(
+            InventoryBatchListSerializer(batch).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 # ============================================================================

@@ -54,6 +54,57 @@ class CanViewMedicine(BasePermission):
         return bool(request.user and request.user.is_authenticated)
 
 
+class CanManageMedicinePackaging(BasePermission):
+    """Only platform administrators can manage shared packaging records."""
+
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role in ('SUPER_ADMIN', 'PLATFORM_ADMIN')
+        )
+
+    def has_object_permission(self, request, view, obj):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role in ('SUPER_ADMIN', 'PLATFORM_ADMIN')
+        )
+
+
+class CanSubmitMedicinePackagingGTIN(BasePermission):
+    """Allow pharmacy users to submit GTINs without editing shared records."""
+
+    PHARMACY_ROLES = {
+        'PHARMACY_OWNER',
+        'PHARMACY_MANAGER',
+        'PHARMACIST',
+        'PHARMACY_STAFF',
+    }
+
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role in self.PHARMACY_ROLES
+        )
+
+
+class CanViewMedicinePackagingGTINSubmissions(BasePermission):
+    """Allow pharmacy contributors to see their scoped history and admins to review all."""
+
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(
+            user
+            and user.is_authenticated
+            and (
+                user.role in CanSubmitMedicinePackagingGTIN.PHARMACY_ROLES
+                or user.role in ('SUPER_ADMIN', 'PLATFORM_ADMIN')
+            )
+        )
+
+
 class CanManagePharmacyInventory(BasePermission):
     """
     Permission to manage inventory for a specific pharmacy.

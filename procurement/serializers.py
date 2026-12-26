@@ -18,7 +18,7 @@ class SupplierSerializer(serializers.ModelSerializer):
 class PurchaseReceiptSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseReceipt
-        fields = ('id', 'quantity', 'batch', 'batch_number', 'expiry_date', 'cost_per_unit', 'received_by', 'received_at', 'notes')
+        fields = ('id', 'quantity', 'internal_quantity', 'external_unit_role', 'gtin', 'batch', 'batch_number', 'expiry_date', 'cost_per_unit', 'received_by', 'received_at', 'notes')
         read_only_fields = ('id', 'batch', 'received_by', 'received_at')
 
 
@@ -30,7 +30,7 @@ class PurchaseItemSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PurchaseItem
-        fields = ('id', 'medicine', 'medicine_display', 'quantity_ordered', 'unit_cost', 'subtotal', 'received_quantity', 'remaining_quantity', 'receipts')
+        fields = ('id', 'medicine', 'medicine_display', 'quantity_ordered', 'unit_cost', 'subtotal', 'received_quantity', 'received_internal_quantity', 'remaining_quantity', 'receipts')
         read_only_fields = ('id', 'subtotal', 'received_quantity', 'remaining_quantity', 'receipts')
 
 
@@ -73,6 +73,7 @@ class PurchaseCreateSerializer(serializers.Serializer):
 
 class ReceivePurchaseSerializer(serializers.Serializer):
     item_id = serializers.UUIDField()
+    gtin = serializers.CharField(required=False, allow_blank=True, max_length=14)
     quantity = serializers.IntegerField(min_value=1)
     batch_number = serializers.CharField(max_length=100)
     expiry_date = serializers.DateField()

@@ -23,9 +23,23 @@ from django.contrib.gis.geos import Point
 
 from pharmacy.models import PharmacyBrand, PharmacyMembership
 from medicine.models import Medicine
-from inventory.models import PharmacyInventoryItem, InventoryBatch, CustomerReturn, InventoryHold, StockReconciliation
+from inventory.models import (
+    CustomerReturn,
+    InventoryBatch,
+    InventoryHold,
+    PharmacyInventoryItem,
+    PharmacyInventoryUnitConfiguration,
+    StockReconciliation,
+)
 from inventory.serializers import PharmacyInventoryListSerializer
-from sales.models import Sale, SaleItem, SaleItemBatchAllocation, StockMovement, Customer
+from sales.models import (
+    Customer,
+    CustomerLedgerEntry,
+    Sale,
+    SaleItem,
+    SaleItemBatchAllocation,
+    StockMovement,
+)
 from .services import (
     StockAdjustmentService, DamageService, ExpiryService, LossService,
     CustomerReturnService, StockReconciliationService, InventoryPublicationService
@@ -454,6 +468,35 @@ class LossRecordingServiceTests(TestDataSetup):
 
 class CustomerReturnServiceTests(TestDataSetup):
     """Tests for CustomerReturnService."""
+
+    def configure_pack_sale_item(self):
+        configuration = PharmacyInventoryUnitConfiguration.objects.create(
+            inventory_item=self.inventory_item,
+            base_unit_name='Pack',
+            sub_unit_name='Strip',
+            sub_units_per_base=10,
+        )
+        self.sale_item.quantity = 2
+        self.sale_item.internal_quantity = 20
+        self.sale_item.unit_role = 'BASE'
+        self.sale_item.unit_name = 'Pack'
+        self.sale_item.conversion_factor = 10
+        self.sale_item.unit_price = Decimal('100.00')
+        self.sale_item.line_discount = Decimal('20.00')
+        self.sale_item.line_total = Decimal('180.00')
+        self.sale_item.save()
+        self.sale.payment_method = 'DEBT'
+        self.sale.save(update_fields=['payment_method', 'updated_at'])
+        CustomerLedgerEntry.objects.create(
+            customer=self.customer,
+            pharmacy=self.pharmacy,
+            sale=self.sale,
+            entry_type='CREDIT_SALE',
+            amount=Decimal('180.00'),
+            balance_after=Decimal('180.00'),
+            created_by=self.pharmacist,
+        )
+        return configuration
     
     def test_initiate_return_creates_pending_record(self):
         """Test initiating a return creates PENDING_REVIEW record."""
@@ -471,6 +514,100 @@ class CustomerReturnServiceTests(TestDataSetup):
         self.assertEqual(return_record.quantity_returned, 5)
         self.assertEqual(return_record.condition, 'SELLABLE')
         self.assertIsNotNone(return_record.initiated_by)
+
+    def test_base_return_restores_internal_quantity_and_credits_external_price(self):
+        configuration = self.configure_pack_sale_item()
+        return_record = CustomerReturnService.initiate_return(
+            sale=self.sale,
+            sale_item=self.sale_item,
+            quantity_returned=1,
+            condition='SELLABLE',
+            reason='CUSTOMER_COMPLAINT',
+            user=self.staff,
+        )
+
+        self.assertEqual(return_record.quantity_returned, 1)
+        self.assertEqual(return_record.internal_quantity_returned, 10)
+        configuration.sub_units_per_base = 5
+        configuration.save()
+
+        initial_stock = self.batch_future.quantity
+        CustomerReturnService.approve_return(return_record, self.pharmacy_manager)
+        CustomerReturnService.process_approved_return(return_record, self.pharmacy_manager)
+
+        self.batch_future.refresh_from_db()
+        return_entry = CustomerLedgerEntry.objects.get(
+            sale=self.sale,
+            entry_type='RETURN',
+        )
+        movement = StockMovement.objects.get(
+            reference_id=return_record.id,
+            movement_type='CUSTOMER_RETURN',
+        )
+        self.assertEqual(self.batch_future.quantity, initial_stock + 10)
+        self.assertEqual(movement.quantity_change, 10)
+        self.assertEqual(return_entry.amount, Decimal('90.00'))
+
+    def test_first_return_preserves_legacy_debt_before_refund(self):
+        self.sale.total = Decimal('200.00')
+        self.sale.amount_paid = Decimal('50.00')
+        self.sale.payment_method = 'DEBT'
+        self.sale.payment_status = 'PARTIAL'
+        self.sale.save(
+            update_fields=['total', 'amount_paid', 'payment_method', 'payment_status', 'updated_at']
+        )
+        self.sale_item.quantity = 20
+        self.sale_item.unit_price = Decimal('10.00')
+        self.sale_item.line_discount = Decimal('0.00')
+        self.sale_item.line_total = Decimal('200.00')
+        self.sale_item.save(
+            update_fields=['quantity', 'unit_price', 'line_discount', 'line_total']
+        )
+
+        return_record = CustomerReturnService.initiate_return(
+            sale=self.sale,
+            sale_item=self.sale_item,
+            quantity_returned=1,
+            condition='SELLABLE',
+            reason='CUSTOMER_COMPLAINT',
+            user=self.staff,
+        )
+        CustomerReturnService.approve_return(return_record, self.pharmacy_manager)
+        CustomerReturnService.process_approved_return(return_record, self.pharmacy_manager)
+
+        opening = self.customer.ledger_entries.get(entry_type='OPENING_BALANCE')
+        return_entry = self.customer.ledger_entries.get(entry_type='RETURN')
+        self.sale.refresh_from_db()
+        self.assertEqual(opening.amount, Decimal('150.00'))
+        self.assertEqual(opening.balance_after, Decimal('150.00'))
+        self.assertEqual(return_entry.amount, Decimal('10.00'))
+        self.assertEqual(return_entry.balance_after, Decimal('140.00'))
+        self.assertEqual(self.customer.outstanding_balance, Decimal('140.00'))
+        self.assertEqual(self.sale.total, Decimal('200.00'))
+        self.assertEqual(self.sale.amount_paid, Decimal('50.00'))
+        self.assertEqual(self.sale.status, 'COMPLETED')
+
+    def test_previous_base_returns_limit_external_quantity(self):
+        self.configure_pack_sale_item()
+        first_return = CustomerReturnService.initiate_return(
+            sale=self.sale,
+            sale_item=self.sale_item,
+            quantity_returned=1,
+            condition='SELLABLE',
+            reason='CUSTOMER_COMPLAINT',
+            user=self.staff,
+        )
+        self.assertEqual(first_return.internal_quantity_returned, 10)
+
+        with self.assertRaisesRegex(ValueError, 'only 1 units remain returnable'):
+            CustomerReturnService.initiate_return(
+                sale=self.sale,
+                sale_item=self.sale_item,
+                quantity_returned=2,
+                condition='SELLABLE',
+                reason='CUSTOMER_COMPLAINT',
+                user=self.staff,
+            )
     
     def test_approve_return_updates_status(self):
         """Test approving a return."""
@@ -1080,4 +1217,3 @@ class PublicationTests(TestDataSetup):
                 user=self.staff,
                 notes='Test'
             )
-

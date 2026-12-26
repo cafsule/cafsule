@@ -2,15 +2,184 @@
 Serializers for Inventory models.
 """
 
+import copy
+from decimal import Decimal
+
 from rest_framework import serializers
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from django.db.models import Sum
 from .models import (
     PharmacyInventoryItem, InventoryBatch, CustomerReturn, 
-    InventoryHold, StockReconciliation
+    InventoryHold, StockReconciliation, PharmacyInventoryUnitConfiguration,
+    PharmacyPackagingGTINMapping, PharmacyPackagingPrice
 )
-from medicine.models import Medicine
+from medicine.models import Medicine, MedicinePackaging, MedicinePackagingGTINSubmission
 from sales.models import Sale, SaleItem
+
+
+class PharmacyInventoryUnitConfigurationSerializer(serializers.ModelSerializer):
+    inventory_item = serializers.UUIDField(source='inventory_item_id', read_only=True)
+    inventory_item_id = serializers.PrimaryKeyRelatedField(
+        source='inventory_item',
+        queryset=PharmacyInventoryItem.objects.all(),
+        write_only=True,
+    )
+    medicine_id = serializers.UUIDField(source='inventory_item.medicine_id', read_only=True)
+
+    class Meta:
+        model = PharmacyInventoryUnitConfiguration
+        fields = (
+            'id', 'inventory_item', 'inventory_item_id', 'medicine_id',
+            'base_unit_name', 'sub_unit_name', 'sub_units_per_base',
+            'created_at', 'updated_at',
+        )
+        read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def validate(self, attrs):
+        candidate = (
+            copy.copy(self.instance)
+            if self.instance
+            else PharmacyInventoryUnitConfiguration()
+        )
+        for field, value in attrs.items():
+            setattr(candidate, field, value)
+        try:
+            candidate.full_clean()
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, 'message_dict') else error.messages
+            raise serializers.ValidationError(detail) from error
+        return attrs
+
+    def validate_inventory_item_id(self, value):
+        if self.instance and value.pk != self.instance.inventory_item_id:
+            raise serializers.ValidationError('The inventory item cannot be changed.')
+        return value
+
+    def create(self, validated_data):
+        try:
+            return super().create(validated_data)
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, 'message_dict') else error.messages
+            raise serializers.ValidationError(detail) from error
+
+    def update(self, instance, validated_data):
+        try:
+            return super().update(instance, validated_data)
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, 'message_dict') else error.messages
+            raise serializers.ValidationError(detail) from error
+
+
+class PharmacyPackagingGTINMappingSerializer(serializers.ModelSerializer):
+    unit_configuration = serializers.UUIDField(
+        source='configuration_id',
+        read_only=True,
+    )
+    configuration_id = serializers.PrimaryKeyRelatedField(
+        source='configuration',
+        queryset=PharmacyInventoryUnitConfiguration.objects.all(),
+        write_only=True,
+    )
+    packaging_id = serializers.PrimaryKeyRelatedField(
+        source='packaging',
+        queryset=MedicinePackaging.objects.all(),
+        write_only=True,
+    )
+    packaging_gtin = serializers.CharField(source='packaging.gtin', read_only=True)
+    packaging_level = serializers.CharField(
+        source='packaging.packaging_level',
+        read_only=True,
+    )
+
+    class Meta:
+        model = PharmacyPackagingGTINMapping
+        fields = (
+            'id', 'unit_configuration', 'configuration_id', 'packaging_id', 'packaging_gtin',
+            'packaging_level', 'unit_role', 'is_active', 'created_at', 'updated_at',
+        )
+        read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def validate(self, attrs):
+        candidate = (
+            copy.copy(self.instance)
+            if self.instance
+            else PharmacyPackagingGTINMapping()
+        )
+        for field, value in attrs.items():
+            setattr(candidate, field, value)
+        try:
+            candidate.full_clean()
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, 'message_dict') else error.messages
+            raise serializers.ValidationError(detail) from error
+        return attrs
+
+    def validate_configuration_id(self, value):
+        if self.instance and value.pk != self.instance.configuration_id:
+            raise serializers.ValidationError('The unit configuration cannot be changed.')
+        return value
+
+    def create(self, validated_data):
+        try:
+            return super().create(validated_data)
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, 'message_dict') else error.messages
+            raise serializers.ValidationError(detail) from error
+
+    def update(self, instance, validated_data):
+        try:
+            return super().update(instance, validated_data)
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, 'message_dict') else error.messages
+            raise serializers.ValidationError(detail) from error
+
+
+class PharmacyPackagingPriceSerializer(serializers.ModelSerializer):
+    inventory_item = serializers.UUIDField(source='inventory_item_id', read_only=True)
+    inventory_item_id = serializers.PrimaryKeyRelatedField(
+        source='inventory_item',
+        queryset=PharmacyInventoryItem.objects.all(),
+        write_only=True,
+    )
+
+    class Meta:
+        model = PharmacyPackagingPrice
+        fields = (
+            'id', 'inventory_item', 'inventory_item_id', 'unit_role',
+            'selling_price', 'is_active', 'created_at', 'updated_at',
+        )
+        read_only_fields = ('id', 'created_at', 'updated_at')
+
+    def validate_selling_price(self, value):
+        if value <= 0:
+            raise serializers.ValidationError('Selling price must be greater than zero.')
+        return value
+
+    def validate(self, attrs):
+        inventory_item = attrs.get(
+            'inventory_item',
+            getattr(self.instance, 'inventory_item', None),
+        )
+        unit_role = attrs.get('unit_role', getattr(self.instance, 'unit_role', None))
+        if inventory_item is None or unit_role not in ('BASE', 'SUB_UNIT'):
+            raise serializers.ValidationError('Select an inventory item and a valid unit role.')
+        if unit_role == 'SUB_UNIT' and not getattr(
+            getattr(inventory_item, 'unit_configuration', None),
+            'sub_unit_name',
+            '',
+        ):
+            raise serializers.ValidationError({
+                'unit_role': 'Configure a sub-unit before setting its selling price.'
+            })
+        if self.instance and (
+            inventory_item.pk != self.instance.inventory_item_id
+            or unit_role != self.instance.unit_role
+        ):
+            raise serializers.ValidationError(
+                'An existing packaging price cannot be moved to another item or role.'
+            )
+        return attrs
 
 
 class InventoryBatchListSerializer(serializers.ModelSerializer):
@@ -51,11 +220,40 @@ class InventoryBatchCreateSerializer(serializers.ModelSerializer):
         return value
 
 
+class DirectInventoryReceiveSerializer(serializers.Serializer):
+    inventory_item_id = serializers.PrimaryKeyRelatedField(
+        source='inventory_item',
+        queryset=PharmacyInventoryItem.objects.all(),
+    )
+    quantity = serializers.IntegerField(min_value=1)
+    unit_role = serializers.ChoiceField(
+        choices=PharmacyInventoryUnitConfiguration.UNIT_ROLE_CHOICES,
+        required=False,
+        allow_blank=True,
+        default='',
+    )
+    gtin = serializers.CharField(required=False, allow_blank=True, max_length=14)
+    batch_number = serializers.CharField(max_length=100)
+    expiry_date = serializers.DateField()
+    cost_per_unit = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal('0.00'),
+    )
+    notes = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_expiry_date(self, value):
+        if value <= timezone.now().date():
+            raise serializers.ValidationError('Expiry date must be in the future.')
+        return value
+
+
 class PharmacyInventoryListSerializer(serializers.ModelSerializer):
     """Simplified inventory item listing"""
     
     medicine_display = serializers.SerializerMethodField()
     medicine_id = serializers.UUIDField(read_only=True)
+    gtins = serializers.SerializerMethodField()
     pharmacy_name = serializers.CharField(source='pharmacy.brand_name', read_only=True)
     pharmacy_id = serializers.CharField(source='pharmacy.pharmacy_id', read_only=True)
     total_quantity = serializers.ReadOnlyField()
@@ -63,7 +261,7 @@ class PharmacyInventoryListSerializer(serializers.ModelSerializer):
     class Meta:
         model = PharmacyInventoryItem
         fields = (
-            'id', 'medicine', 'medicine_id', 'medicine_display', 'pharmacy', 'pharmacy_name',
+            'id', 'medicine', 'medicine_id', 'medicine_display', 'gtins', 'pharmacy', 'pharmacy_name',
             'pharmacy_id', 'selling_price', 'reorder_level', 'status', 'is_published',
             'total_quantity', 'created_at', 'updated_at'
         )
@@ -71,6 +269,34 @@ class PharmacyInventoryListSerializer(serializers.ModelSerializer):
     
     def get_medicine_display(self, obj):
         return obj.medicine.get_display_name()
+
+    def get_gtins(self, obj):
+        shared_gtins = (
+            packaging.gtin
+            for packaging in obj.medicine.packagings.all()
+            if packaging.is_active and packaging.gtin
+        )
+        pharmacy_submissions = getattr(
+            obj.pharmacy,
+            '_prefetched_objects_cache',
+            {},
+        ).get('medicine_packaging_gtin_submissions')
+        if pharmacy_submissions is None:
+            pharmacy_submissions = MedicinePackagingGTINSubmission.objects.filter(
+                pharmacy_id=obj.pharmacy_id,
+                medicine_id=obj.medicine_id,
+                local_use_status='ACTIVE',
+            ).only('gtin', 'medicine_id')
+        private_gtins = (
+            submission.gtin
+            for submission in pharmacy_submissions
+            if (
+                submission.medicine_id == obj.medicine_id
+                and submission.local_use_status == 'ACTIVE'
+                and submission.gtin
+            )
+        )
+        return sorted(set(shared_gtins).union(private_gtins))
 
 
 class PharmacyInventoryDetailSerializer(serializers.ModelSerializer):
@@ -80,6 +306,7 @@ class PharmacyInventoryDetailSerializer(serializers.ModelSerializer):
         queryset=Medicine.objects.all()
     )
     medicine_display = serializers.SerializerMethodField()
+    gtins = serializers.SerializerMethodField()
     published_by_name = serializers.SerializerMethodField()
     total_quantity = serializers.ReadOnlyField()
     has_expired_stock = serializers.ReadOnlyField()
@@ -88,7 +315,7 @@ class PharmacyInventoryDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = PharmacyInventoryItem
         fields = (
-            'id', 'pharmacy', 'medicine', 'medicine_display',
+            'id', 'pharmacy', 'medicine', 'medicine_display', 'gtins',
             'selling_price', 'reorder_level', 'status', 'is_published', 'published_at',
             'published_by', 'published_by_name', 'total_quantity',
             'has_expired_stock', 'batches', 'created_at', 'updated_at'
@@ -100,7 +327,9 @@ class PharmacyInventoryDetailSerializer(serializers.ModelSerializer):
     
     def get_medicine_display(self, obj):
         return obj.medicine.get_display_name()
-    
+
+    get_gtins = PharmacyInventoryListSerializer.get_gtins
+
     def get_published_by_name(self, obj):
         if obj.published_by:
             return obj.published_by.get_full_name()
@@ -230,10 +459,14 @@ class CustomerReturnListSerializer(serializers.ModelSerializer):
         model = CustomerReturn
         fields = (
             'id', 'sale_number', 'customer_name', 'medicine_name', 'quantity_returned',
+            'internal_quantity_returned', 'unit_role', 'unit_name',
             'condition', 'condition_display', 'status', 'status_display',
             'created_at'
         )
         read_only_fields = fields
+
+    unit_role = serializers.CharField(source='sale_item.unit_role', read_only=True)
+    unit_name = serializers.CharField(source='sale_item.unit_name', read_only=True)
 
 
 class CustomerReturnDetailSerializer(serializers.ModelSerializer):
@@ -257,12 +490,15 @@ class CustomerReturnDetailSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     condition_display = serializers.CharField(source='get_condition_display', read_only=True)
     disposition_display = serializers.CharField(source='get_disposition_display', read_only=True)
+    unit_role = serializers.CharField(source='sale_item.unit_role', read_only=True)
+    unit_name = serializers.CharField(source='sale_item.unit_name', read_only=True)
     
     class Meta:
         model = CustomerReturn
         fields = (
             'id', 'sale', 'sale_number', 'customer_name', 'sale_item', 'inventory_item',
             'medicine_name', 'batch', 'batch_number', 'quantity_returned',
+            'internal_quantity_returned', 'unit_role', 'unit_name',
             'condition', 'condition_display', 'reason', 'notes', 'status',
             'status_display', 'disposition', 'disposition_display',
             'initiated_by', 'initiated_by_name', 'reviewed_by', 'reviewed_by_name',

@@ -136,6 +136,8 @@ class SaleCompletionService:
         # Check quantity
         if sale_item.quantity <= 0:
             raise ValueError(f"Sale item quantity must be > 0")
+        if (sale_item.internal_quantity or sale_item.quantity) <= 0:
+            raise ValueError("Sale item internal quantity must be > 0")
         
         # Check that unit price is positive
         if sale_item.unit_price <= 0:
@@ -246,7 +248,7 @@ class SaleCompletionService:
         # Get FEFO-ordered batch allocations
         allocations = FEFOBatchAllocator.allocate_batches(
             sale_item.inventory_item,
-            sale_item.quantity
+            sale_item.internal_quantity or sale_item.quantity
         )
         
         # Lock batches and reduce quantities
@@ -292,6 +294,24 @@ class SaleVoidService:
         if locked_sale.status != 'COMPLETED':
             raise ValueError(f"Cannot void sale with status {locked_sale.status}")
 
+        customer_balance_before = None
+        debt_to_reverse = max(
+            Decimal('0.00'),
+            locked_sale.total - locked_sale.amount_paid,
+        )
+        if (
+            locked_sale.customer_id
+            and locked_sale.payment_method == 'DEBT'
+            and debt_to_reverse > Decimal('0.00')
+        ):
+            customer = Customer.objects.select_for_update().get(
+                pk=locked_sale.customer_id,
+            )
+            customer_balance_before = Customer.initialize_ledger(
+                customer.pk,
+                user,
+            )
+
         allocations = SaleItemBatchAllocation.objects.filter(
             sale_item__sale=locked_sale
         ).select_related('sale_item', 'batch', 'sale_item__inventory_item')
@@ -308,25 +328,23 @@ class SaleVoidService:
                 user=user,
                 notes=reason,
             )
-
         locked_sale.void(user, reason)
 
-        if locked_sale.customer_id and locked_sale.payment_method == 'DEBT':
-            customer = Customer.objects.select_for_update().get(pk=locked_sale.customer_id)
-            reversal_amount = min(
-                customer.outstanding_balance,
-                max(Decimal('0.00'), locked_sale.total - locked_sale.amount_paid),
-            )
+        if customer_balance_before is not None:
+            reversal_amount = min(customer_balance_before, debt_to_reverse)
             if reversal_amount > Decimal('0.00'):
                 CustomerLedgerEntry.objects.create(
-                    customer=customer,
+                    customer_id=locked_sale.customer_id,
                     pharmacy=locked_sale.pharmacy,
                     sale=locked_sale,
                     entry_type='VOID',
                     amount=reversal_amount,
                     description=f'Voided credit sale {locked_sale.receipt_number}',
                     notes=reason,
-                    balance_after=max(Decimal('0.00'), customer.outstanding_balance - reversal_amount),
+                    balance_after=max(
+                        Decimal('0.00'),
+                        customer_balance_before - reversal_amount,
+                    ),
                     created_by=user,
                 )
 

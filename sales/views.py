@@ -115,7 +115,9 @@ class CustomerViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     @transaction.atomic
     def record_payment(self, request, pk=None):
-        customer = self.get_object()
+        customer = Customer.objects.select_for_update().get(
+            pk=self.get_object().pk,
+        )
         serializer = CustomerPaymentSerializer(data=request.data, context={'customer': customer})
         serializer.is_valid(raise_exception=True)
 
@@ -128,6 +130,10 @@ class CustomerViewSet(viewsets.ModelViewSet):
             if sale.status != 'COMPLETED':
                 return Response({'detail': 'Only completed sales can receive customer payments.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        starting_balance = Customer.initialize_ledger(
+            customer.pk,
+            request.user,
+        )
         payment = CustomerPayment.objects.create(
             customer=customer,
             pharmacy=customer.pharmacy,
@@ -139,7 +145,6 @@ class CustomerViewSet(viewsets.ModelViewSet):
             recorded_by=request.user,
         )
 
-        starting_balance = customer.outstanding_balance
         remaining_balance = max(Decimal('0.00'), starting_balance - payment.amount)
         customer_ledger = CustomerLedgerEntry.objects.create(
             customer=customer,
@@ -413,6 +418,10 @@ class SaleViewSet(viewsets.ModelViewSet):
                 sale=sale,
                 inventory_item=serializer.validated_data['inventory_item_id'],
                 quantity=serializer.validated_data['quantity'],
+                internal_quantity=serializer.validated_data['internal_quantity'],
+                unit_role=serializer.validated_data['resolved_unit_role'],
+                unit_name=serializer.validated_data['unit_name'],
+                conversion_factor=serializer.validated_data['conversion_factor'],
                 unit_price=serializer.validated_data['unit_price'],
                 line_discount=serializer.validated_data['line_discount'],
                 line_total=serializer.validated_data['line_total']

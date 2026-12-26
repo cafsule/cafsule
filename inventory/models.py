@@ -13,11 +13,12 @@ import uuid
 from django.db import models, transaction
 from django.utils import timezone
 from django.core.validators import MinValueValidator
+from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from decimal import Decimal
 
 from pharmacy.models import PharmacyBrand
-from medicine.models import Medicine
+from medicine.models import Medicine, MedicinePackaging
 
 User = get_user_model()
 
@@ -204,6 +205,338 @@ class PharmacyInventoryItem(models.Model):
         self.save(update_fields=['is_published', 'unpublished_at', 'unpublished_by', 'updated_at'])
 
 
+class PharmacyInventoryUnitConfiguration(models.Model):
+    """A pharmacy's base and optional sub-unit for one inventory item."""
+
+    UNIT_ROLE_CHOICES = (
+        ('BASE', 'Base unit'),
+        ('SUB_UNIT', 'Sub-unit'),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    inventory_item = models.OneToOneField(
+        PharmacyInventoryItem,
+        on_delete=models.CASCADE,
+        related_name='unit_configuration',
+    )
+    base_unit_name = models.CharField(max_length=100)
+    sub_unit_name = models.CharField(max_length=100, blank=True, default='')
+    sub_units_per_base = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'pharmacy_inventory_unit_configuration'
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(base_unit_name__regex=r'\S'),
+                name='inventory_unit_base_name_valid',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(sub_unit_name='', sub_units_per_base__isnull=True)
+                    | (
+                        models.Q(sub_unit_name__regex=r'\S')
+                        & models.Q(sub_units_per_base__gte=1)
+                    )
+                ),
+                name='inventory_unit_subunit_conversion_valid',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.base_unit_name = (self.base_unit_name or '').strip()
+        self.sub_unit_name = (self.sub_unit_name or '').strip()
+        if not self.base_unit_name:
+            raise ValidationError({'base_unit_name': 'Enter a base unit name.'})
+        if self.sub_unit_name and (
+            self.sub_units_per_base is None or self.sub_units_per_base <= 0
+        ):
+            raise ValidationError({
+                'sub_units_per_base': 'Enter a positive conversion when a sub-unit is set.'
+            })
+        if not self.sub_unit_name and self.sub_units_per_base is not None:
+            raise ValidationError({
+                'sub_units_per_base': 'Conversion must be empty when no sub-unit is set.'
+            })
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if self.pk and not self._state.adding:
+                previous = type(self).objects.select_for_update().get(pk=self.pk)
+                if previous.sub_unit_name and not (self.sub_unit_name or '').strip():
+                    has_active_mapping = self.gtin_mappings.filter(
+                        unit_role='SUB_UNIT',
+                        is_active=True,
+                    ).exists()
+                    has_active_price = PharmacyPackagingPrice.objects.filter(
+                        inventory_item_id=self.inventory_item_id,
+                        packaging__isnull=True,
+                        unit_role='SUB_UNIT',
+                        is_active=True,
+                    ).exists()
+                    if has_active_mapping or has_active_price:
+                        raise ValidationError({
+                            'sub_unit_name': (
+                                'Resolve active sub-unit GTIN mappings and prices '
+                                'before removing the sub-unit.'
+                            )
+                        })
+            self.full_clean()
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        if self.sub_unit_name:
+            return (
+                f'{self.inventory_item}: {self.base_unit_name} / '
+                f'{self.sub_unit_name} ({self.sub_units_per_base})'
+            )
+        return f'{self.inventory_item}: {self.base_unit_name}'
+
+
+class PharmacyPackagingGTINMapping(models.Model):
+    """Maps a shared manufacturer GTIN to a pharmacy-specific unit role.
+
+    Cross-table validation runs on model saves. Direct bulk writes can bypass
+    these rules; application code must use individual model saves or serializers.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    configuration = models.ForeignKey(
+        PharmacyInventoryUnitConfiguration,
+        on_delete=models.CASCADE,
+        related_name='gtin_mappings',
+    )
+    packaging = models.ForeignKey(
+        MedicinePackaging,
+        on_delete=models.CASCADE,
+        related_name='inventory_unit_mappings',
+    )
+    unit_role = models.CharField(
+        max_length=10,
+        choices=PharmacyInventoryUnitConfiguration.UNIT_ROLE_CHOICES,
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'pharmacy_packaging_gtin_mapping'
+        constraints = [
+            models.UniqueConstraint(
+                fields=('configuration', 'packaging'),
+                name='unique_inventory_gtin_mapping',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(unit_role__in=('BASE', 'SUB_UNIT')),
+                name='inventory_gtin_mapping_role_valid',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.configuration_id and self.packaging_id:
+            packaging = self.packaging
+            if not packaging.is_active:
+                raise ValidationError({
+                    'packaging': 'Only active shared GTIN records can be mapped.'
+                })
+            if not packaging.gtin or not packaging.gtin.strip():
+                raise ValidationError({
+                    'packaging': 'The shared packaging record must have a GTIN.'
+                })
+        if (
+            self.configuration_id
+            and self.packaging_id
+            and self.configuration.inventory_item.medicine_id != self.packaging.medicine_id
+        ):
+            raise ValidationError({
+                'packaging': 'The GTIN packaging must belong to this inventory item medicine.'
+            })
+        if (
+            self.configuration_id
+            and self.unit_role == 'SUB_UNIT'
+            and not self.configuration.sub_unit_name
+        ):
+            raise ValidationError({
+                'unit_role': 'This configuration does not have a sub-unit.'
+            })
+        if self.is_active and self.configuration_id and self.packaging_id:
+            inventory_item_id = self.configuration.inventory_item_id
+            has_legacy_price = PharmacyPackagingPrice.objects.filter(
+                inventory_item_id=inventory_item_id,
+                packaging_id=self.packaging_id,
+                is_active=True,
+            ).exists()
+            has_local_role_price = PharmacyPackagingPrice.objects.filter(
+                inventory_item_id=inventory_item_id,
+                packaging__isnull=True,
+                unit_role=self.unit_role,
+                is_active=True,
+            ).exists()
+            if has_legacy_price and has_local_role_price:
+                raise ValidationError({
+                    'packaging': (
+                        'An active legacy packaging price and local unit-role price '
+                        'would conflict for this mapping.'
+                    )
+                })
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if self.configuration_id:
+                self.configuration = (
+                    PharmacyInventoryUnitConfiguration.objects
+                    .select_for_update()
+                    .get(pk=self.configuration_id)
+                )
+            self.full_clean()
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.packaging.gtin}: {self.get_unit_role_display()}'
+
+
+class PharmacyPackagingPrice(models.Model):
+    """Pharmacy-specific selling price for legacy packaging or local units.
+
+    Rows with ``unit_role`` are the intended price source for the pharmacy-local
+    unit system. Legacy ``packaging`` rows remain intact for compatibility;
+    their global packaging conversion factor is not a local conversion rule.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    inventory_item = models.ForeignKey(
+        PharmacyInventoryItem,
+        on_delete=models.CASCADE,
+        related_name='packaging_prices',
+    )
+    packaging = models.ForeignKey(
+        'medicine.MedicinePackaging',
+        on_delete=models.CASCADE,
+        related_name='pharmacy_prices',
+        null=True,
+        blank=True,
+    )
+    unit_role = models.CharField(
+        max_length=10,
+        choices=PharmacyInventoryUnitConfiguration.UNIT_ROLE_CHOICES,
+        blank=True,
+        default='',
+    )
+    selling_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal('0.00'))],
+        help_text="Selling price in NGN",
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'pharmacy_packaging_price'
+        ordering = ('inventory_item', 'packaging')
+        constraints = [
+            models.UniqueConstraint(
+                fields=('inventory_item', 'packaging'),
+                name='unique_inventory_packaging_price',
+            ),
+            models.UniqueConstraint(
+                fields=('inventory_item', 'unit_role'),
+                condition=models.Q(packaging__isnull=True),
+                name='unique_inventory_unit_role_price',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(packaging__isnull=False, unit_role='')
+                    | models.Q(
+                        packaging__isnull=True,
+                        unit_role__in=('BASE', 'SUB_UNIT'),
+                    )
+                ),
+                name='inventory_packaging_price_target_valid',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(selling_price__gte=0),
+                name='packaging_price_non_negative',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if (
+            self.inventory_item_id
+            and self.packaging_id
+            and self.inventory_item.medicine_id != self.packaging.medicine_id
+        ):
+            raise ValidationError({
+                'packaging': 'The packaging must belong to the inventory item medicine.'
+            })
+        if self.unit_role and self.inventory_item_id:
+            try:
+                configuration = self.inventory_item.unit_configuration
+            except PharmacyInventoryUnitConfiguration.DoesNotExist as error:
+                raise ValidationError({
+                    'unit_role': 'Configure units for this inventory item before setting a unit price.'
+                }) from error
+            if self.unit_role == 'SUB_UNIT' and not configuration.sub_unit_name:
+                raise ValidationError({
+                    'unit_role': 'This inventory item does not have a sub-unit.'
+                })
+        if self.is_active and self.unit_role:
+            has_conflicting_legacy_price = PharmacyPackagingPrice.objects.filter(
+                inventory_item_id=self.inventory_item_id,
+                packaging__isnull=False,
+                is_active=True,
+                packaging__inventory_unit_mappings__configuration__inventory_item_id=self.inventory_item_id,
+                packaging__inventory_unit_mappings__unit_role=self.unit_role,
+                packaging__inventory_unit_mappings__is_active=True,
+            ).exists()
+            if has_conflicting_legacy_price:
+                raise ValidationError({
+                    'unit_role': (
+                        'An active legacy packaging price already covers this mapped '
+                        'unit role; resolve it before adding a local role price.'
+                    )
+                })
+        if self.is_active and self.packaging_id:
+            mapped_role = PharmacyPackagingGTINMapping.objects.filter(
+                configuration__inventory_item_id=self.inventory_item_id,
+                packaging_id=self.packaging_id,
+                is_active=True,
+            ).values_list('unit_role', flat=True).first()
+            if mapped_role and PharmacyPackagingPrice.objects.filter(
+                inventory_item_id=self.inventory_item_id,
+                packaging__isnull=True,
+                unit_role=mapped_role,
+                is_active=True,
+            ).exists():
+                raise ValidationError({
+                    'packaging': (
+                        'An active local unit price already exists for this mapped '
+                        'packaging role; resolve it before adding a legacy price.'
+                    )
+                })
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if self.inventory_item_id:
+                PharmacyInventoryUnitConfiguration.objects.select_for_update().filter(
+                    inventory_item_id=self.inventory_item_id
+                ).first()
+            self.full_clean()
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.inventory_item} - {self.packaging} ({self.selling_price})'
+
+
 class InventoryBatch(models.Model):
     """
     Specific stock batch for an inventory item.
@@ -377,6 +710,10 @@ class CustomerReturn(models.Model):
         validators=[MinValueValidator(1)],
         help_text="Quantity being returned"
     )
+    internal_quantity_returned = models.PositiveIntegerField(
+        default=0,
+        help_text="Returned stock quantity in the inventory item's internal unit",
+    )
     
     condition = models.CharField(
         max_length=20,
@@ -450,6 +787,11 @@ class CustomerReturn(models.Model):
     
     def __str__(self):
         return f"Return {self.id} - {self.quantity_returned} units ({self.get_status_display()})"
+
+    def save(self, *args, **kwargs):
+        if not self.internal_quantity_returned and self.quantity_returned:
+            self.internal_quantity_returned = self.quantity_returned
+        super().save(*args, **kwargs)
     
     def approve(self, user):
         """Mark return as approved"""

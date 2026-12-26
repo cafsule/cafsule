@@ -15,15 +15,31 @@ Test cases cover:
 """
 
 from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest import skipUnless
+
+from django.db import close_old_connections, connection, connections, transaction
 from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 from django.contrib.auth import get_user_model
+from rest_framework.test import APIClient
 
 from pharmacy.models import PharmacyBrand, PharmacyMembership
 from medicine.models import Medicine
-from inventory.models import PharmacyInventoryItem, InventoryBatch
+from inventory.models import (
+    InventoryBatch,
+    PharmacyInventoryItem,
+    PharmacyInventoryUnitConfiguration,
+    PharmacyPackagingPrice,
+)
 from sales.models import Sale, SaleItem, SaleItemBatchAllocation, Customer, CustomerLedgerEntry, StockMovement
-from sales.serializers import CustomerSerializer, SaleDetailSerializer
+from sales.serializers import (
+    CustomerSerializer,
+    SaleDetailSerializer,
+    SaleItemCreateUpdateSerializer,
+)
 from sales.services import SaleCompletionService, SaleVoidService, FEFOBatchAllocator, generate_receipt_number
 
 User = get_user_model()
@@ -180,6 +196,168 @@ class SaleItemTestCase(TestCase):
             status='DRAFT',
             created_by=self.owner
         )
+
+    def validate_sale_item(self, payload):
+        serializer = SaleItemCreateUpdateSerializer(
+            data=payload,
+            context={'sale_id': self.sale.id, 'pharmacy': self.pharmacy},
+        )
+        with transaction.atomic():
+            serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    def test_legacy_sale_item_keeps_inventory_price_and_quantity(self):
+        validated = self.validate_sale_item({
+            'inventory_item_id': str(self.inventory.id),
+            'quantity': 3,
+        })
+
+        self.assertEqual(validated['unit_price'], Decimal('100.00'))
+        self.assertEqual(validated['internal_quantity'], 3)
+        self.assertEqual(validated['resolved_unit_role'], '')
+        self.assertEqual(validated['conversion_factor'], None)
+
+    def test_simple_inventory_sale_uses_normal_price_and_deducts_ordinary_stock(self):
+        batch = InventoryBatch.objects.create(
+            inventory_item=self.inventory,
+            batch_number='SIMPLE-SALE-LOT',
+            quantity=5,
+            expiry_date=timezone.now().date() + timezone.timedelta(days=30),
+        )
+        validated = self.validate_sale_item({
+            'inventory_item_id': str(self.inventory.id),
+            'quantity': 2,
+        })
+        sale_item = SaleItem.objects.create(
+            sale=self.sale,
+            inventory_item=validated['inventory_item_id'],
+            quantity=validated['quantity'],
+            internal_quantity=validated['internal_quantity'],
+            unit_role=validated['resolved_unit_role'],
+            unit_name=validated['unit_name'],
+            conversion_factor=validated['conversion_factor'],
+            unit_price=validated['unit_price'],
+            line_discount=validated['line_discount'],
+            line_total=validated['line_total'],
+        )
+
+        self.assertEqual(sale_item.unit_price, Decimal('100.00'))
+        self.assertEqual(sale_item.internal_quantity, 2)
+        SaleCompletionService.complete_sale(self.sale, self.owner)
+
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity, 3)
+        self.assertEqual(
+            StockMovement.objects.get(sale_item=sale_item).quantity_change,
+            -2,
+        )
+
+    def test_simple_inventory_sale_rejects_insufficient_stock_at_checkout(self):
+        batch = InventoryBatch.objects.create(
+            inventory_item=self.inventory,
+            batch_number='SIMPLE-INSUFFICIENT-LOT',
+            quantity=2,
+            expiry_date=timezone.now().date() + timezone.timedelta(days=30),
+        )
+        validated = self.validate_sale_item({
+            'inventory_item_id': str(self.inventory.id),
+            'quantity': 3,
+        })
+        SaleItem.objects.create(
+            sale=self.sale,
+            inventory_item=validated['inventory_item_id'],
+            quantity=validated['quantity'],
+            internal_quantity=validated['internal_quantity'],
+            unit_price=validated['unit_price'],
+            line_total=validated['line_total'],
+        )
+
+        with self.assertRaisesRegex(ValueError, 'Insufficient stock'):
+            SaleCompletionService.complete_sale(self.sale, self.owner)
+
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity, 2)
+        self.sale.refresh_from_db()
+        self.assertEqual(self.sale.status, 'DRAFT')
+
+    def test_base_and_subunit_roles_use_pharmacy_prices_and_external_discount(self):
+        configuration = PharmacyInventoryUnitConfiguration.objects.create(
+            inventory_item=self.inventory,
+            base_unit_name='Pack',
+            sub_unit_name='Strip',
+            sub_units_per_base=10,
+        )
+        PharmacyPackagingPrice.objects.create(
+            inventory_item=self.inventory,
+            unit_role='BASE',
+            selling_price=Decimal('5000.00'),
+        )
+        PharmacyPackagingPrice.objects.create(
+            inventory_item=self.inventory,
+            unit_role='SUB_UNIT',
+            selling_price=Decimal('550.00'),
+        )
+
+        base = self.validate_sale_item({
+            'inventory_item_id': str(self.inventory.id),
+            'quantity': 2,
+            'unit_role': 'BASE',
+            'line_discount': '100.00',
+        })
+        sub_unit = self.validate_sale_item({
+            'inventory_item_id': str(self.inventory.id),
+            'quantity': 3,
+            'unit_role': 'SUB_UNIT',
+        })
+
+        self.assertEqual(base['unit_price'], Decimal('5000.00'))
+        self.assertEqual(base['internal_quantity'], 20)
+        self.assertEqual(base['resolved_unit_role'], 'BASE')
+        self.assertEqual(base['unit_name'], configuration.base_unit_name)
+        self.assertEqual(base['conversion_factor'], 10)
+        self.assertEqual(base['line_total'], Decimal('9900.00'))
+        self.assertEqual(sub_unit['unit_price'], Decimal('550.00'))
+        self.assertEqual(sub_unit['internal_quantity'], 3)
+        self.assertEqual(sub_unit['resolved_unit_role'], 'SUB_UNIT')
+        self.assertEqual(sub_unit['unit_name'], configuration.sub_unit_name)
+        self.assertEqual(sub_unit['conversion_factor'], 1)
+        self.assertEqual(sub_unit['line_total'], Decimal('1650.00'))
+
+    def test_configured_role_without_active_price_is_rejected(self):
+        PharmacyInventoryUnitConfiguration.objects.create(
+            inventory_item=self.inventory,
+            base_unit_name='Pack',
+            sub_unit_name='Strip',
+            sub_units_per_base=10,
+        )
+
+        serializer = SaleItemCreateUpdateSerializer(
+            data={
+                'inventory_item_id': str(self.inventory.id),
+                'quantity': 1,
+                'unit_role': 'BASE',
+            },
+            context={'sale_id': self.sale.id, 'pharmacy': self.pharmacy},
+        )
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('No active positive selling price', str(serializer.errors['unit_role']))
+
+    def test_subunit_role_requires_configured_subunit(self):
+        PharmacyInventoryUnitConfiguration.objects.create(
+            inventory_item=self.inventory,
+            base_unit_name='Bottle',
+        )
+
+        serializer = SaleItemCreateUpdateSerializer(
+            data={
+                'inventory_item_id': str(self.inventory.id),
+                'quantity': 1,
+                'unit_role': 'SUB_UNIT',
+            },
+            context={'sale_id': self.sale.id, 'pharmacy': self.pharmacy},
+        )
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('no configured sub-unit', str(serializer.errors['unit_role']))
     
     def test_sale_can_contain_multiple_items(self):
         """Test 5: Sale can contain multiple items"""
@@ -458,40 +636,179 @@ class SaleCompletionTestCase(TransactionTestCase):
         # Batch quantity should decrease
         self.batch.refresh_from_db()
         self.assertEqual(self.batch.quantity, initial_quantity - 20)
-    
-    def test_credit_sale_ledger_uses_requested_payment_amount(self):
-        customer = Customer.objects.create(
-            pharmacy=self.pharmacy,
-            first_name='Credit',
-            customer_type='REGISTERED',
+
+    def test_base_sale_uses_saved_internal_quantity_for_fefo_and_void(self):
+        configuration = PharmacyInventoryUnitConfiguration.objects.create(
+            inventory_item=self.inventory,
+            base_unit_name='Pack',
+            sub_unit_name='Strip',
+            sub_units_per_base=10,
         )
-        prior_sale = Sale.objects.create(
+        PharmacyPackagingPrice.objects.create(
+            inventory_item=self.inventory,
+            unit_role='BASE',
+            selling_price=Decimal('5000.00'),
+        )
+        early_batch = InventoryBatch.objects.create(
+            inventory_item=self.inventory,
+            batch_number='EARLY-BATCH',
+            quantity=15,
+            expiry_date=timezone.now().date() + timezone.timedelta(days=30),
+        )
+        sale = Sale.objects.create(
             pharmacy=self.pharmacy,
-            customer=customer,
             receipt_number=generate_receipt_number(self.pharmacy.id),
-            status='COMPLETED',
-            subtotal=Decimal('550.00'),
-            total=Decimal('550.00'),
-            payment_method='DEBT',
-            payment_status='PARTIAL',
-            amount_paid=Decimal('0.00'),
-            sold_by=self.owner,
+            status='DRAFT',
+            created_by=self.owner,
         )
-        CustomerLedgerEntry.objects.create(
-            customer=customer,
-            pharmacy=self.pharmacy,
-            sale=prior_sale,
-            entry_type='CREDIT_SALE',
-            amount=Decimal('550.00'),
-            balance_after=Decimal('550.00'),
+        serializer = SaleItemCreateUpdateSerializer(
+            data={
+                'inventory_item_id': str(self.inventory.id),
+                'quantity': 2,
+                'unit_role': 'BASE',
+                'line_discount': '100.00',
+            },
+            context={'sale_id': sale.id, 'pharmacy': self.pharmacy},
+        )
+        with transaction.atomic():
+            serializer.is_valid(raise_exception=True)
+        item = SaleItem.objects.create(
+            sale=sale,
+            inventory_item=serializer.validated_data['inventory_item_id'],
+            quantity=serializer.validated_data['quantity'],
+            internal_quantity=serializer.validated_data['internal_quantity'],
+            unit_role=serializer.validated_data['resolved_unit_role'],
+            unit_name=serializer.validated_data['unit_name'],
+            conversion_factor=serializer.validated_data['conversion_factor'],
+            unit_price=serializer.validated_data['unit_price'],
+            line_discount=serializer.validated_data['line_discount'],
+            line_total=serializer.validated_data['line_total'],
         )
 
+        configuration.sub_units_per_base = 5
+        configuration.save()
+        SaleCompletionService.complete_sale(sale, self.owner)
+
+        self.assertEqual(item.quantity, 2)
+        self.assertEqual(item.internal_quantity, 20)
+        self.assertEqual(item.conversion_factor, 10)
+        self.assertEqual(item.unit_price, Decimal('5000.00'))
+        allocations = list(item.batch_allocations_rel.order_by('created_at'))
+        self.assertEqual(
+            [(allocation.batch_id, allocation.quantity) for allocation in allocations],
+            [(early_batch.id, 15), (self.batch.id, 5)],
+        )
+        self.assertEqual(
+            sum(
+                movement.quantity_change
+                for movement in StockMovement.objects.filter(sale=sale, movement_type='SALE')
+            ),
+            -20,
+        )
+
+        SaleVoidService.void_sale(sale, self.owner, 'Restore exact pack sale allocations')
+        early_batch.refresh_from_db()
+        self.batch.refresh_from_db()
+        self.assertEqual(early_batch.quantity, 15)
+        self.assertEqual(self.batch.quantity, 100)
+        self.assertEqual(
+            sum(
+                movement.quantity_change
+                for movement in StockMovement.objects.filter(sale=sale, movement_type='VOID')
+            ),
+            20,
+        )
+
+    def test_internal_stock_shortage_rolls_back_base_sale(self):
+        sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='DRAFT',
+            created_by=self.owner,
+        )
+        item = SaleItem.objects.create(
+            sale=sale,
+            inventory_item=self.inventory,
+            quantity=11,
+            internal_quantity=110,
+            unit_role='BASE',
+            unit_name='Pack',
+            conversion_factor=10,
+            unit_price=Decimal('5000.00'),
+            line_total=Decimal('55000.00'),
+        )
+
+        with self.assertRaisesRegex(ValueError, 'Insufficient stock'):
+            SaleCompletionService.complete_sale(sale, self.owner)
+
+        self.batch.refresh_from_db()
+        sale.refresh_from_db()
+        self.assertEqual(sale.status, 'DRAFT')
+        self.assertEqual(self.batch.quantity, 100)
+        self.assertFalse(item.batch_allocations_rel.exists())
+        self.assertFalse(StockMovement.objects.filter(sale=sale).exists())
+
+    def test_subunit_sale_deducts_subunits_directly(self):
+        sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='DRAFT',
+            created_by=self.owner,
+        )
+        item = SaleItem.objects.create(
+            sale=sale,
+            inventory_item=self.inventory,
+            quantity=3,
+            internal_quantity=3,
+            unit_role='SUB_UNIT',
+            unit_name='Strip',
+            conversion_factor=1,
+            unit_price=Decimal('550.00'),
+            line_total=Decimal('1650.00'),
+        )
+
+        SaleCompletionService.complete_sale(sale, self.owner)
+
+        self.batch.refresh_from_db()
+        self.assertEqual(self.batch.quantity, 97)
+        self.assertEqual(item.batch_allocations_rel.get().quantity, 3)
+        self.assertEqual(
+            StockMovement.objects.get(sale=sale, movement_type='SALE').quantity_change,
+            -3,
+        )
+
+    def test_credit_sale_ledger_uses_requested_payment_amount(self):
         for paid, expected_outstanding, expected_balance, expected_status in (
             (Decimal('0.00'), Decimal('1050.00'), Decimal('1600.00'), 'PENDING'),
             (Decimal('500.00'), Decimal('550.00'), Decimal('1100.00'), 'PARTIAL'),
             (Decimal('1050.00'), Decimal('0.00'), Decimal('550.00'), 'PAID'),
         ):
             with self.subTest(paid=paid):
+                customer = Customer.objects.create(
+                    pharmacy=self.pharmacy,
+                    first_name='Credit',
+                    customer_type='REGISTERED',
+                )
+                prior_sale = Sale.objects.create(
+                    pharmacy=self.pharmacy,
+                    customer=customer,
+                    receipt_number=generate_receipt_number(self.pharmacy.id),
+                    status='COMPLETED',
+                    subtotal=Decimal('550.00'),
+                    total=Decimal('550.00'),
+                    payment_method='DEBT',
+                    payment_status='PARTIAL',
+                    amount_paid=Decimal('0.00'),
+                    sold_by=self.owner,
+                )
+                CustomerLedgerEntry.objects.create(
+                    customer=customer,
+                    pharmacy=self.pharmacy,
+                    sale=prior_sale,
+                    entry_type='CREDIT_SALE',
+                    amount=Decimal('550.00'),
+                    balance_after=Decimal('550.00'),
+                )
                 sale = Sale.objects.create(
                     pharmacy=self.pharmacy,
                     customer=customer,
@@ -561,6 +878,247 @@ class SaleCompletionTestCase(TransactionTestCase):
         self.assertEqual(sale.remaining_balance, Decimal('1050.00'))
         self.assertEqual(ledger_entry.amount, Decimal('1050.00'))
         self.assertEqual(ledger_entry.balance_after, Decimal('1050.00'))
+        self.assertFalse(
+            customer.ledger_entries.filter(entry_type='OPENING_BALANCE').exists()
+        )
+        self.assertEqual(customer.outstanding_balance, Decimal('1050.00'))
+
+    def test_existing_legacy_debt_is_opened_before_new_credit_sale(self):
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Legacy debt',
+            customer_type='REGISTERED',
+        )
+        historical_sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('120.00'),
+            amount_paid=Decimal('40.00'),
+            payment_method='DEBT',
+            payment_status='PARTIAL',
+            sold_by=self.owner,
+        )
+        sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='DRAFT',
+            payment_method='DEBT',
+            created_by=self.owner,
+        )
+        SaleItem.objects.create(
+            sale=sale,
+            inventory_item=self.inventory,
+            quantity=1,
+            unit_price=Decimal('30.00'),
+            line_total=Decimal('30.00'),
+        )
+
+        SaleCompletionService.complete_sale(sale, self.owner)
+
+        historical_sale.refresh_from_db()
+        opening = customer.ledger_entries.get(entry_type='OPENING_BALANCE')
+        credit_sale = sale.ledger_entries.get(entry_type='CREDIT_SALE')
+        self.assertEqual(opening.amount, Decimal('80.00'))
+        self.assertEqual(opening.balance_after, Decimal('80.00'))
+        self.assertEqual(credit_sale.amount, Decimal('30.00'))
+        self.assertEqual(credit_sale.balance_after, Decimal('110.00'))
+        self.assertEqual(customer.outstanding_balance, Decimal('110.00'))
+        self.assertEqual(historical_sale.total, Decimal('120.00'))
+        self.assertEqual(historical_sale.amount_paid, Decimal('40.00'))
+        self.assertEqual(historical_sale.status, 'COMPLETED')
+
+    def test_zero_legacy_balance_does_not_create_opening_entry(self):
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Settled history',
+            customer_type='REGISTERED',
+        )
+        Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('100.00'),
+            amount_paid=Decimal('100.00'),
+            payment_method='DEBT',
+            payment_status='PAID',
+            sold_by=self.owner,
+        )
+        sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='DRAFT',
+            payment_method='DEBT',
+            created_by=self.owner,
+        )
+        SaleItem.objects.create(
+            sale=sale,
+            inventory_item=self.inventory,
+            quantity=1,
+            unit_price=Decimal('25.00'),
+            line_total=Decimal('25.00'),
+        )
+
+        SaleCompletionService.complete_sale(sale, self.owner)
+
+        credit_sale = sale.ledger_entries.get(entry_type='CREDIT_SALE')
+        self.assertFalse(
+            customer.ledger_entries.filter(entry_type='OPENING_BALANCE').exists()
+        )
+        self.assertEqual(credit_sale.balance_after, Decimal('25.00'))
+        self.assertEqual(customer.outstanding_balance, Decimal('25.00'))
+
+    def test_opening_balance_initialization_is_idempotent(self):
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Initialize twice',
+            customer_type='REGISTERED',
+        )
+        Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('90.00'),
+            amount_paid=Decimal('0.00'),
+            sold_by=self.owner,
+        )
+
+        first_balance = Customer.initialize_ledger(customer.pk, self.owner)
+        second_balance = Customer.initialize_ledger(customer.pk, self.owner)
+
+        self.assertEqual(first_balance, Decimal('90.00'))
+        self.assertEqual(second_balance, Decimal('90.00'))
+        self.assertEqual(
+            customer.ledger_entries.filter(entry_type='OPENING_BALANCE').count(),
+            1,
+        )
+        self.assertEqual(customer.outstanding_balance, Decimal('90.00'))
+
+    def test_established_ledger_is_not_given_an_opening_entry(self):
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Established ledger',
+            customer_type='REGISTERED',
+        )
+        CustomerLedgerEntry.objects.create(
+            customer=customer,
+            pharmacy=self.pharmacy,
+            entry_type='CREDIT_SALE',
+            amount=Decimal('70.00'),
+            balance_after=Decimal('70.00'),
+        )
+
+        balance = Customer.initialize_ledger(customer.pk, self.owner)
+
+        self.assertEqual(balance, Decimal('70.00'))
+        self.assertFalse(
+            customer.ledger_entries.filter(entry_type='OPENING_BALANCE').exists()
+        )
+        self.assertEqual(customer.outstanding_balance, Decimal('70.00'))
+
+    def test_sale_void_captures_legacy_balance_before_voiding_sale(self):
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Legacy void',
+            customer_type='REGISTERED',
+        )
+        other_sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('40.00'),
+            amount_paid=Decimal('0.00'),
+            payment_method='DEBT',
+            payment_status='PENDING',
+            sold_by=self.owner,
+        )
+        sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('100.00'),
+            amount_paid=Decimal('25.00'),
+            payment_method='DEBT',
+            payment_status='PARTIAL',
+            sold_by=self.owner,
+        )
+        item = SaleItem.objects.create(
+            sale=sale,
+            inventory_item=self.inventory,
+            quantity=1,
+            unit_price=Decimal('100.00'),
+            line_total=Decimal('100.00'),
+        )
+        SaleItemBatchAllocation.objects.create(
+            sale_item=item,
+            batch=self.batch,
+            quantity=1,
+        )
+        self.batch.quantity -= 1
+        self.batch.save(update_fields=['quantity', 'updated_at'])
+
+        SaleVoidService.void_sale(sale, self.owner, 'Legacy debt void')
+
+        opening = customer.ledger_entries.get(entry_type='OPENING_BALANCE')
+        void_entry = sale.ledger_entries.get(entry_type='VOID')
+        other_sale.refresh_from_db()
+        sale.refresh_from_db()
+        self.assertEqual(opening.amount, Decimal('115.00'))
+        self.assertEqual(opening.balance_after, Decimal('115.00'))
+        self.assertEqual(void_entry.amount, Decimal('75.00'))
+        self.assertEqual(void_entry.balance_after, Decimal('40.00'))
+        self.assertEqual(customer.outstanding_balance, Decimal('40.00'))
+        self.assertEqual(other_sale.total, Decimal('40.00'))
+        self.assertEqual(other_sale.status, 'COMPLETED')
+        self.assertEqual(sale.status, 'VOIDED')
+        self.assertEqual(sale.amount_paid, Decimal('25.00'))
+
+    @skipUnless(
+        connection.features.has_select_for_update,
+        'Concurrent row-locking test requires database SELECT FOR UPDATE support.',
+    )
+    def test_concurrent_initialization_creates_one_opening_entry(self):
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Concurrent initialization',
+            customer_type='REGISTERED',
+        )
+        Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('125.00'),
+            amount_paid=Decimal('0.00'),
+            sold_by=self.owner,
+        )
+        barrier = Barrier(2)
+
+        def initialize():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                return Customer.initialize_ledger(customer.pk, self.owner)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: initialize(), range(2)))
+
+        customer.refresh_from_db()
+        self.assertEqual(results, [Decimal('125.00'), Decimal('125.00')])
+        self.assertEqual(
+            customer.ledger_entries.filter(entry_type='OPENING_BALANCE').count(),
+            1,
+        )
+        self.assertEqual(customer.outstanding_balance, Decimal('125.00'))
 
     def test_explicit_full_payment_persists_total_as_amount_paid(self):
         sale = Sale.objects.create(
@@ -952,6 +1510,43 @@ class CustomerCreditAndPaymentTestCase(TestCase):
         self.assertEqual(self.customer.total_sales, Decimal('210.00'))
         self.assertEqual(self.customer.total_paid, Decimal('40.00'))
         self.assertEqual(self.customer.outstanding_balance, Decimal('170.00'))
+
+    def test_first_payment_preserves_legacy_debt_before_recording_payment(self):
+        historical_sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=self.customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            total=Decimal('200.00'),
+            amount_paid=Decimal('50.00'),
+            payment_method='DEBT',
+            payment_status='PARTIAL',
+            sold_by=self.owner,
+        )
+        client = APIClient()
+        client.force_authenticate(self.owner)
+
+        response = client.post(
+            reverse(
+                'sales:customer-record-payment',
+                kwargs={'pk': self.customer.pk},
+            ),
+            {'amount': '40.00', 'payment_method': 'CASH'},
+            format='json',
+        )
+
+        historical_sale.refresh_from_db()
+        opening = self.customer.ledger_entries.get(entry_type='OPENING_BALANCE')
+        payment_entry = self.customer.ledger_entries.get(entry_type='PAYMENT')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(opening.amount, Decimal('150.00'))
+        self.assertEqual(opening.balance_after, Decimal('150.00'))
+        self.assertEqual(payment_entry.amount, Decimal('40.00'))
+        self.assertEqual(payment_entry.balance_after, Decimal('110.00'))
+        self.assertEqual(self.customer.outstanding_balance, Decimal('110.00'))
+        self.assertEqual(historical_sale.total, Decimal('200.00'))
+        self.assertEqual(historical_sale.amount_paid, Decimal('50.00'))
+        self.assertEqual(historical_sale.status, 'COMPLETED')
 
     def test_customer_payment_application_updates_sale_and_respects_remaining_balance(self):
         sale = Sale.objects.create(

@@ -33,7 +33,7 @@ def _normalize_csrf_origins(values):
 
 
 def _is_valid_production_cors_origin(origin):
-    return origin.startswith('https://') or origin == 'http://localhost:5173'
+    return origin.startswith('https://') or origin == 'http://localhost:5174'
 
 
 def _looks_like_placeholder(value):
@@ -113,7 +113,7 @@ SIMPLE_JWT = {
 
 # SECURITY WARNING: keep the secret key used in production secret!
 # SECURITY WARNING: don't run with debug turned on in production!
-ALLOWED_HOSTS = _get_csv_env('ALLOWED_HOSTS', 'localhost,127.0.0.1,0.0.0.0:8080,')
+ALLOWED_HOSTS = _get_csv_env('ALLOWED_HOSTS', 'localhost,127.0.0.1,0.0.0.0,10.112.184.228,10.235.181.228')
 
 
 # Application definition
@@ -400,12 +400,12 @@ CORS_ALLOW_ALL_ORIGINS = _get_bool_env('CORS_ALLOW_ALL_ORIGINS', str(DEBUG))
 # Or more securely (recommended)
 CORS_ALLOWED_ORIGINS = _get_csv_env(
     'CORS_ALLOWED_ORIGINS',
-    'http://localhost:3000,http://localhost:5173,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000'
+    'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
 )
 CSRF_TRUSTED_ORIGINS = _normalize_csrf_origins(
     _get_csv_env(
         'CSRF_TRUSTED_ORIGINS',
-        'http://localhost:3000,http://localhost:5173,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000'
+        'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
     )
 )
 if not DEBUG:

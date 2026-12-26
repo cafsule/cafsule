@@ -5,11 +5,29 @@ from .views import (
     CustomerReturnViewSet, InventoryHoldViewSet,
     StockAdjustmentViewSet, DamageRecordingViewSet,
     ExpiryRecordingViewSet, LossRecordingViewSet,
-    StockReconciliationViewSet, PublicInventoryViewSet
+    StockReconciliationViewSet, PublicInventoryViewSet,
+    PharmacyInventoryUnitConfigurationViewSet,
+    PharmacyPackagingGTINMappingViewSet,
+    PharmacyPackagingPriceViewSet,
 )
 
 router = DefaultRouter()
 router.register(r'items', PharmacyInventoryViewSet, basename='inventory-item')
+router.register(
+    r'unit-configurations',
+    PharmacyInventoryUnitConfigurationViewSet,
+    basename='inventory-unit-configuration',
+)
+router.register(
+    r'packaging-gtin-mappings',
+    PharmacyPackagingGTINMappingViewSet,
+    basename='inventory-packaging-gtin-mapping',
+)
+router.register(
+    r'packaging-prices',
+    PharmacyPackagingPriceViewSet,
+    basename='inventory-packaging-price',
+)
 router.register(r'batches', InventoryBatchViewSet, basename='inventory-batch')
 router.register(r'returns', CustomerReturnViewSet, basename='customer-return')
 router.register(r'holds', InventoryHoldViewSet, basename='inventory-hold')

@@ -17,7 +17,12 @@ from .models import (
     Sale, SaleItem, SaleItemBatchAllocation, Customer, StockMovement,
     CustomerPayment, CustomerLedgerEntry
 )
-from inventory.models import PharmacyInventoryItem, InventoryBatch
+from inventory.models import (
+    InventoryBatch,
+    PharmacyInventoryItem,
+    PharmacyInventoryUnitConfiguration,
+    PharmacyPackagingPrice,
+)
 from pharmacy.models import PharmacyBrand
 
 
@@ -156,11 +161,13 @@ class SaleItemDetailSerializer(serializers.ModelSerializer):
         model = SaleItem
         fields = (
             'id', 'sale', 'inventory_item', 'medicine_name', 'quantity',
+            'internal_quantity', 'unit_role', 'unit_name', 'conversion_factor',
             'unit_price', 'line_discount', 'line_total', 'batch_allocations',
             'created_at'
         )
         read_only_fields = (
-            'id', 'sale', 'unit_price', 'line_total', 'batch_allocations',
+            'id', 'sale', 'internal_quantity', 'unit_role', 'unit_name',
+            'conversion_factor', 'unit_price', 'line_total', 'batch_allocations',
             'created_at'
         )
 
@@ -182,6 +189,11 @@ class SaleItemCreateUpdateSerializer(serializers.Serializer):
     quantity = serializers.IntegerField(
         min_value=1,
         help_text="Quantity to sell"
+    )
+    unit_role = serializers.ChoiceField(
+        choices=PharmacyInventoryUnitConfiguration.UNIT_ROLE_CHOICES,
+        required=False,
+        help_text="Pharmacy-configured unit role for this sale",
     )
     line_discount = serializers.DecimalField(
         max_digits=12,
@@ -239,8 +251,57 @@ class SaleItemCreateUpdateSerializer(serializers.Serializer):
                 f"Inventory item is {inventory_item.get_status_display()}"
             )
         
-        # Get server-side price
-        unit_price = inventory_item.selling_price
+        unit_role = data.get('unit_role', '')
+        internal_quantity = quantity
+        unit_name = ''
+        conversion_factor = None
+
+        if unit_role:
+            try:
+                configuration = PharmacyInventoryUnitConfiguration.objects.select_for_update().get(
+                    inventory_item=inventory_item,
+                )
+            except PharmacyInventoryUnitConfiguration.DoesNotExist as error:
+                raise serializers.ValidationError({
+                    'unit_role': 'Configure inventory units before selecting a unit role.',
+                }) from error
+
+            if unit_role == 'SUB_UNIT':
+                if not configuration.sub_unit_name:
+                    raise serializers.ValidationError({
+                        'unit_role': 'This inventory item has no configured sub-unit.',
+                    })
+                unit_name = configuration.sub_unit_name
+                conversion_factor = 1
+            else:
+                unit_name = configuration.base_unit_name
+                if configuration.sub_unit_name:
+                    conversion_factor = configuration.sub_units_per_base
+                    internal_quantity = quantity * conversion_factor
+                else:
+                    conversion_factor = 1
+
+            if internal_quantity > 2147483647:
+                raise serializers.ValidationError({
+                    'quantity': 'Converted stock quantity exceeds the supported limit.',
+                })
+
+            packaging_price = PharmacyPackagingPrice.objects.filter(
+                inventory_item=inventory_item,
+                packaging__isnull=True,
+                unit_role=unit_role,
+                is_active=True,
+            ).first()
+            if packaging_price is None or packaging_price.selling_price <= Decimal('0.00'):
+                raise serializers.ValidationError({
+                    'unit_role': (
+                        f'No active positive selling price is configured for the '
+                        f'{unit_name or unit_role} unit.'
+                    ),
+                })
+            unit_price = packaging_price.selling_price
+        else:
+            unit_price = inventory_item.selling_price
         
         # Calculate line total
         line_total = (Decimal(str(quantity)) * unit_price) - line_discount
@@ -257,6 +318,10 @@ class SaleItemCreateUpdateSerializer(serializers.Serializer):
         # Store server-side values in data
         data['unit_price'] = unit_price
         data['line_total'] = line_total
+        data['internal_quantity'] = internal_quantity
+        data['resolved_unit_role'] = unit_role
+        data['unit_name'] = unit_name
+        data['conversion_factor'] = conversion_factor
         
         return data
 

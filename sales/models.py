@@ -113,9 +113,23 @@ class Customer(models.Model):
         return Decimal(total)
 
     @property
+    def legacy_outstanding_balance(self):
+        sales_total = (
+            self.sales.filter(status='COMPLETED').aggregate(total=Sum('total'))['total']
+            or Decimal('0.00')
+        )
+        paid_total = (
+            self.sales.filter(status='COMPLETED').aggregate(total=Sum('amount_paid'))['total']
+            or Decimal('0.00')
+        )
+        return max(Decimal('0.00'), Decimal(sales_total) - Decimal(paid_total))
+
+    @property
     def outstanding_balance(self):
         """Customer's remaining debt based on authoritative ledger entries when present."""
-        debits = self.ledger_entries.filter(entry_type__in=['CREDIT_SALE', 'ADJUSTMENT']).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+        debits = self.ledger_entries.filter(
+            entry_type__in=['OPENING_BALANCE', 'CREDIT_SALE', 'ADJUSTMENT']
+        ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
         credits = self.ledger_entries.filter(entry_type__in=['PAYMENT', 'RETURN', 'VOID']).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
         if self.ledger_entries.exists():
             balance = debits - credits
@@ -123,10 +137,29 @@ class Customer(models.Model):
                 return Decimal('0.00')
             return balance
 
-        balance = self.total_sales - self.total_paid
-        if balance < Decimal('0.00'):
-            return Decimal('0.00')
-        return balance
+        return self.legacy_outstanding_balance
+
+    @classmethod
+    @transaction.atomic
+    def initialize_ledger(cls, customer_id, created_by=None):
+        """Capture legacy debt once, before recording a customer's first ledger event."""
+        customer = cls.objects.select_for_update().get(pk=customer_id)
+        if customer.ledger_entries.exists():
+            return customer.outstanding_balance
+
+        opening_balance = customer.legacy_outstanding_balance
+        if opening_balance > Decimal('0.00'):
+            CustomerLedgerEntry.objects.create(
+                customer=customer,
+                pharmacy=customer.pharmacy,
+                entry_type='OPENING_BALANCE',
+                amount=opening_balance,
+                description='Opening customer balance',
+                notes='Legacy outstanding balance captured when ledger accounting began.',
+                balance_after=opening_balance,
+                created_by=created_by,
+            )
+        return opening_balance
 
     @property
     def sales_count(self):
@@ -212,6 +245,7 @@ class CustomerLedgerEntry(models.Model):
     """Authoritative customer account ledger for sales, payments, adjustments and reversals."""
 
     ENTRY_TYPE_CHOICES = (
+        ('OPENING_BALANCE', 'Opening Balance'),
         ('CREDIT_SALE', 'Credit Sale'),
         ('PAYMENT', 'Payment'),
         ('RETURN', 'Approved Return'),
@@ -281,6 +315,13 @@ class CustomerLedgerEntry(models.Model):
             models.Index(fields=['pharmacy', 'created_at']),
             models.Index(fields=['sale']),
             models.Index(fields=['payment']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['customer'],
+                condition=models.Q(entry_type='OPENING_BALANCE'),
+                name='sales_customer_one_opening_balance',
+            ),
         ]
 
     def __str__(self):
@@ -537,7 +578,7 @@ class Sale(models.Model):
             if self.customer.pharmacy_id != self.pharmacy_id:
                 raise ValueError('Customer does not belong to this pharmacy.')
 
-    def register_customer_ledger_entry(self, *, entry_type, amount, description='', notes='', payment=None, created_by=None):
+    def register_customer_ledger_entry(self, *, entry_type, amount, description='', notes='', payment=None, created_by=None, balance_before=None):
         """Create an authoritative ledger transaction for customer balances."""
         if not self.customer_id:
             return None
@@ -546,7 +587,11 @@ class Sale(models.Model):
         if amount_decimal < Decimal('0.00'):
             raise ValueError('Ledger amounts cannot be negative.')
 
-        current_balance = self.customer.outstanding_balance
+        current_balance = (
+            self.customer.outstanding_balance
+            if balance_before is None
+            else balance_before
+        )
         new_balance = current_balance + amount_decimal
         if new_balance < Decimal('0.00'):
             new_balance = Decimal('0.00')
@@ -610,13 +655,21 @@ class Sale(models.Model):
 
         self.validate_debt_sale()
 
+        balance_before = None
+        balance_delta = self.total - self.amount_paid
+        if (
+            self.payment_method == 'DEBT'
+            and self.customer_id
+            and balance_delta > Decimal('0.00')
+        ):
+            balance_before = Customer.initialize_ledger(self.customer_id, user)
+
         self.status = 'COMPLETED'
         self.completed_at = timezone.now()
         self.sold_by = user
         self.save(update_fields=['status', 'completed_at', 'sold_by', 'updated_at'])
 
         if self.payment_method == 'DEBT' and self.customer_id:
-            balance_delta = self.total - self.amount_paid
             if balance_delta > Decimal('0.00'):
                 self.register_customer_ledger_entry(
                     entry_type='CREDIT_SALE',
@@ -624,6 +677,7 @@ class Sale(models.Model):
                     description=f'Credit sale {self.receipt_number}',
                     notes='Debt sale recorded to customer account.',
                     created_by=user,
+                    balance_before=balance_before,
                 )
     
     def void(self, user, reason=''):
@@ -676,6 +730,14 @@ class SaleItem(models.Model):
         validators=[MinValueValidator(1)],
         help_text="Quantity sold"
     )
+
+    internal_quantity = models.PositiveIntegerField(
+        default=0,
+        help_text="Quantity deducted from inventory in its internal stock unit",
+    )
+    unit_role = models.CharField(max_length=10, blank=True, default='')
+    unit_name = models.CharField(max_length=100, blank=True, default='')
+    conversion_factor = models.PositiveIntegerField(null=True, blank=True)
     
     unit_price = models.DecimalField(
         max_digits=10,
@@ -716,6 +778,14 @@ class SaleItem(models.Model):
     
     def __str__(self):
         return f"SaleItem {self.inventory_item} x {self.quantity} in {self.sale.receipt_number}"
+
+    def save(self, *args, **kwargs):
+        if not self.internal_quantity and self.quantity:
+            self.internal_quantity = self.quantity
+        super().save(*args, **kwargs)
+
+    def internal_quantity_for(self, external_quantity):
+        return external_quantity * (self.conversion_factor or 1)
     
     @property
     def batch_allocations(self):

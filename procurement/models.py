@@ -79,6 +79,7 @@ class PurchaseItem(models.Model):
     quantity_ordered = models.PositiveIntegerField(validators=[MinValueValidator(1)])
     unit_cost = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0.00'))])
     received_quantity = models.PositiveIntegerField(default=0)
+    received_internal_quantity = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -99,6 +100,9 @@ class PurchaseReceipt(models.Model):
     purchase_item = models.ForeignKey(PurchaseItem, on_delete=models.PROTECT, related_name='receipts')
     batch = models.ForeignKey('inventory.InventoryBatch', on_delete=models.PROTECT, related_name='purchase_receipts')
     quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    internal_quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)], default=1)
+    external_unit_role = models.CharField(max_length=10, blank=True, default='')
+    gtin = models.CharField(max_length=14, blank=True, default='')
     batch_number = models.CharField(max_length=100)
     expiry_date = models.DateField()
     cost_per_unit = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0.00'))])

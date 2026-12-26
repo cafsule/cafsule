@@ -56,6 +56,7 @@ def reverse_assignment(apps, schema_editor):
 class Migration(migrations.Migration):
     dependencies = [
         ('medicine', '0002_make_medicines_pharmacy_specific'),
+        ('inventory', '0001_initial'),
         ('pharmacy', '0015_alter_pharmacybrand_brand_name'),
     ]
 

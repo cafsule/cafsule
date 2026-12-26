@@ -1,7 +1,8 @@
 from django.contrib import admin
 from .models import (
-    PharmacyInventoryItem, InventoryBatch, CustomerReturn,
-    InventoryHold, StockReconciliation
+    PharmacyInventoryItem, PharmacyPackagingPrice,
+    PharmacyInventoryUnitConfiguration, PharmacyPackagingGTINMapping,
+    InventoryBatch, CustomerReturn, InventoryHold, StockReconciliation
 )
 
 
@@ -45,6 +46,42 @@ class PharmacyInventoryItemAdmin(admin.ModelAdmin):
             'classes': ('collapse',)
         }),
     )
+
+
+@admin.register(PharmacyPackagingPrice)
+class PharmacyPackagingPriceAdmin(admin.ModelAdmin):
+    list_display = (
+        'inventory_item', 'packaging', 'unit_role', 'selling_price',
+        'is_active', 'updated_at',
+    )
+    list_filter = ('is_active', 'inventory_item__pharmacy')
+    search_fields = (
+        'inventory_item__pharmacy__brand_name',
+        'inventory_item__medicine__generic_name',
+        'packaging__gtin',
+    )
+
+
+@admin.register(PharmacyInventoryUnitConfiguration)
+class PharmacyInventoryUnitConfigurationAdmin(admin.ModelAdmin):
+    list_display = (
+        'inventory_item', 'base_unit_name', 'sub_unit_name',
+        'sub_units_per_base', 'updated_at',
+    )
+    list_filter = ('inventory_item__pharmacy',)
+    search_fields = (
+        'inventory_item__pharmacy__brand_name',
+        'inventory_item__medicine__generic_name',
+    )
+
+
+@admin.register(PharmacyPackagingGTINMapping)
+class PharmacyPackagingGTINMappingAdmin(admin.ModelAdmin):
+    list_display = (
+        'configuration', 'packaging', 'unit_role', 'is_active', 'updated_at',
+    )
+    list_filter = ('unit_role', 'is_active', 'configuration__inventory_item__pharmacy')
+    search_fields = ('packaging__gtin', 'configuration__inventory_item__medicine__generic_name')
 
 
 @admin.register(InventoryBatch)
