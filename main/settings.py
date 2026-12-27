@@ -33,7 +33,7 @@ def _normalize_csrf_origins(values):
 
 
 def _is_valid_production_cors_origin(origin):
-    return origin.startswith('https://') or origin == 'http://localhost:5174'
+    return origin.startswith('https://') or origin == 'http://localhost:5173'
 
 
 def _looks_like_placeholder(value):
@@ -338,7 +338,10 @@ FEEDBACK_RECIPIENT_EMAIL = os.getenv(
     'FEEDBACK_RECIPIENT_EMAIL',
     'codemaniac13@gmail.com' if DEBUG else '',
 ).strip()
-FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:5173').strip().rstrip('/')
+FRONTEND_URL = os.getenv(
+    'FRONTEND_URL',
+    'http://localhost:5173' if DEBUG else '',
+).strip().rstrip('/')
 if EMAIL_TIMEOUT <= 0:
     raise ImproperlyConfigured('EMAIL_TIMEOUT must be a positive number of seconds.')
 if EMAIL_USE_TLS and EMAIL_USE_SSL:
@@ -398,20 +401,28 @@ REST_FRAMEWORK = {
 CORS_ALLOW_ALL_ORIGINS = _get_bool_env('CORS_ALLOW_ALL_ORIGINS', str(DEBUG))
 
 # Or more securely (recommended)
+_default_cors_origins = (
+    'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,'
+    'http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
+    if DEBUG and FRONTEND_URL else FRONTEND_URL
+)
 CORS_ALLOWED_ORIGINS = _get_csv_env(
     'CORS_ALLOWED_ORIGINS',
-    'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
+    _default_cors_origins,
+)
+_default_csrf_trusted_origins = (
+    'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,'
+    'http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
+    if DEBUG else ''
 )
 CSRF_TRUSTED_ORIGINS = _normalize_csrf_origins(
     _get_csv_env(
         'CSRF_TRUSTED_ORIGINS',
-        'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
+        _default_csrf_trusted_origins,
     )
 )
 if not DEBUG:
-    if not FRONTEND_URL.startswith('https://') or _looks_like_placeholder(FRONTEND_URL):
-        raise ImproperlyConfigured('FRONTEND_URL must be the actual HTTPS frontend origin in production.')
-    required_origins = ('ALLOWED_HOSTS', 'CORS_ALLOWED_ORIGINS', 'CSRF_TRUSTED_ORIGINS')
+    required_origins = ('ALLOWED_HOSTS',)
     missing_origins = [name for name in required_origins if not os.getenv(name, '').strip()]
     if missing_origins:
         raise ImproperlyConfigured(

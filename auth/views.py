@@ -638,7 +638,7 @@ class PasswordResetRequestView(APIView):
             pass
         
         return Response({
-            'message': 'If an account exists with this email, a password reset link will be sent'
+            'message': 'If an account exists with this email, password reset instructions will be sent'
         }, status=status.HTTP_200_OK)
 
 class PasswordResetConfirmView(APIView):

@@ -48,7 +48,7 @@ class SocialAuthTokenValidationTests(SimpleTestCase):
 
 @override_settings(
     EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-    FRONTEND_URL='http://localhost:3000',
+    FRONTEND_URL='https://frontend.cafsule.test',
 )
 class EmailTasksTests(TestCase):
     def test_send_verification_email_sends_verification_link(self):
@@ -64,7 +64,7 @@ class EmailTasksTests(TestCase):
         self.assertTrue(result)
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn('Verify your email address', mail.outbox[0].subject)
-        self.assertIn('http://localhost:3000/verify-email?token=test-token-123', mail.outbox[0].body)
+        self.assertIn('https://frontend.cafsule.test/verify-email?token=test-token-123', mail.outbox[0].body)
 
     def test_send_password_reset_email_sends_reset_link(self):
         user = User.objects.create_user(
@@ -79,7 +79,40 @@ class EmailTasksTests(TestCase):
         self.assertTrue(result)
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn('Password Reset Request', mail.outbox[0].subject)
-        self.assertIn('http://localhost:3000/reset-password?token=reset-token-456', mail.outbox[0].body)
+        self.assertIn('https://frontend.cafsule.test/reset-password?token=reset-token-456', mail.outbox[0].body)
+
+    @override_settings(FRONTEND_URL='')
+    def test_send_verification_email_provides_api_instructions_without_frontend(self):
+        user = User.objects.create_user(
+            email='backendverify@example.com',
+            password='StrongPass123!',
+        )
+
+        result = send_verification_email(user.id, 'backend-verification-token')
+
+        self.assertTrue(result)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('/api/auth/verify-email/', mail.outbox[0].body)
+        self.assertIn('"token": "backend-verification-token"', mail.outbox[0].body)
+        self.assertNotIn('localhost:5173', mail.outbox[0].body)
+        self.assertNotIn('verify-email?token=', mail.outbox[0].body)
+
+    @override_settings(FRONTEND_URL='')
+    def test_send_password_reset_email_provides_api_instructions_without_frontend(self):
+        user = User.objects.create_user(
+            email='backendreset@example.com',
+            password='StrongPass123!',
+        )
+
+        result = send_password_reset_email(user.id, 'backend-reset-token')
+
+        self.assertTrue(result)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('/api/auth/password/reset/confirm/', mail.outbox[0].body)
+        self.assertIn('"token": "backend-reset-token"', mail.outbox[0].body)
+        self.assertIn('"new_password": "<new password>"', mail.outbox[0].body)
+        self.assertNotIn('localhost:5173', mail.outbox[0].body)
+        self.assertNotIn('reset-password?token=', mail.outbox[0].body)
 
 
 class PlatformActivityEndpointTests(TestCase):

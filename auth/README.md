@@ -585,13 +585,13 @@ This file contains Celery background jobs used for mail delivery.
 ### Functions
 
 #### `_frontend_url(path)`
-Builds frontend URLs from the configured `FRONTEND_URL` setting.
+Builds a frontend URL only when `FRONTEND_URL` is configured. Without a frontend, verification and password-reset emails provide the corresponding backend API endpoint and token instructions instead.
 
 #### `send_verification_email(user_id, token)`
-Sends a verification email with a link containing the token.
+Sends a verification email with a configured frontend link, or backend API instructions when no frontend is configured.
 
 #### `send_password_reset_email(user_id, token)`
-Sends a password reset link.
+Sends a password-reset email with a configured frontend link, or backend API instructions when no frontend is configured.
 
 #### `cleanup_expired_tokens()`
 Deactivates expired verification and reset tokens.

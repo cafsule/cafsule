@@ -12,9 +12,9 @@ logger = logging.getLogger(__name__)
 
 
 def _frontend_url(path):
-    """Return absolute frontend URL while handling missing settings gracefully."""
-    frontend_url = getattr(settings, 'FRONTEND_URL', 'http://localhost:5173').strip().rstrip('/')
-    return f"{frontend_url}{path}" if frontend_url else path
+    """Return an absolute frontend URL only when a frontend is configured."""
+    frontend_url = getattr(settings, 'FRONTEND_URL', '').strip().rstrip('/')
+    return f"{frontend_url}{path}" if frontend_url else None
 
 
 def _send_email(subject, message, recipient, purpose, user_id):
@@ -61,13 +61,19 @@ def send_verification_email(user_id, token):
         return False
 
     verification_url = _frontend_url(f"/verify-email?token={token}")
+    if verification_url:
+        instructions = f"""Please click the link below to verify your email address:
+    {verification_url}"""
+    else:
+        instructions = f"""To verify your email address, submit an HTTP POST request to
+    /api/auth/verify-email/ with this JSON body:
+    {{"token": "{token}"}}"""
     message = f"""
     Hello {user.get_full_name() or user.email},
 
-    Please click the link below to verify your email address:
-    {verification_url}
+    {instructions}
 
-    This link will expire in {settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS} hours.
+    This verification token will expire in {settings.EMAIL_VERIFICATION_TOKEN_EXPIRY_HOURS} hours.
 
     If you didn't request this, please ignore this email.
     """
@@ -90,13 +96,19 @@ def send_password_reset_email(user_id, token):
         return False
 
     reset_url = _frontend_url(f"/reset-password?token={token}")
+    if reset_url:
+        instructions = f"""You requested a password reset. Click the link below to reset your password:
+    {reset_url}"""
+    else:
+        instructions = f"""You requested a password reset. Submit an HTTP POST request to
+    /api/auth/password/reset/confirm/ with this JSON body (choose a new password):
+    {{"token": "{token}", "new_password": "<new password>"}}"""
     message = f"""
     Hello {user.get_full_name() or user.email},
 
-    You requested a password reset. Click the link below to reset your password:
-    {reset_url}
+    {instructions}
 
-    This link will expire in {settings.PASSWORD_RESET_TOKEN_EXPIRY_HOURS} hours.
+    This password reset token will expire in {settings.PASSWORD_RESET_TOKEN_EXPIRY_HOURS} hours.
 
     If you didn't request this, please ignore this email.
     """
