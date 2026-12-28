@@ -9,6 +9,14 @@ from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 
+_LOCAL_DEVELOPMENT_CORS_ORIGIN = 'http://localhost:5173'
+_TAURI_ANDROID_CORS_ORIGIN = 'https://tauri.localhost'
+_PRODUCTION_CORS_DEVELOPMENT_ORIGINS = (
+    _LOCAL_DEVELOPMENT_CORS_ORIGIN,
+    _TAURI_ANDROID_CORS_ORIGIN,
+)
+
+
 def _get_bool_env(name, default=False):
     return os.getenv(name, str(default)).strip().lower() in {'1', 'true', 'yes', 'on'}
 
@@ -33,7 +41,7 @@ def _normalize_csrf_origins(values):
 
 
 def _is_valid_production_cors_origin(origin):
-    return origin.startswith('https://') or origin == 'http://localhost:5173'
+    return origin.startswith('https://') or origin in _PRODUCTION_CORS_DEVELOPMENT_ORIGINS
 
 
 def _looks_like_placeholder(value):
@@ -410,6 +418,10 @@ CORS_ALLOWED_ORIGINS = _get_csv_env(
     'CORS_ALLOWED_ORIGINS',
     _default_cors_origins,
 )
+if not DEBUG:
+    for origin in _PRODUCTION_CORS_DEVELOPMENT_ORIGINS:
+        if origin not in CORS_ALLOWED_ORIGINS:
+            CORS_ALLOWED_ORIGINS.append(origin)
 _default_csrf_trusted_origins = (
     'http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:8000,'
     'http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:8000,http://10.235.181.228:8000'
