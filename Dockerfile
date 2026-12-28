@@ -18,24 +18,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libproj-dev \
     binutils \
     curl \
+    gosu \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY . .
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN groupadd --gid 1000 appgroup \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/appuser appuser \
     && chown -R appuser:appgroup /app \
     && chmod -R u+rwX /app \
+    && chmod 755 /usr/local/bin/docker-entrypoint.sh \
     && DEBUG=1 \
        SECRET_KEY=collectstatic-only-key \
        JWT_SIGNING_KEY=build-only-jwt-signing-key-not-used-at-runtime \
        DB_NAME=build_only DB_USER=build_only DB_PASSWORD=build_only \
        python manage.py collectstatic --noinput --clear
 
-USER appuser
+USER root
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 EXPOSE 10000
 
