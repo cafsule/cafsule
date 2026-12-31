@@ -221,7 +221,10 @@ class SocialAuthView(APIView):
                 'user': UserSerializer(user).data
             }, status=status.HTTP_200_OK)
         except Exception as e:
-            logger.error(f"Social auth token generation error: {str(e)}")
+            logger.error(
+                'Social auth token generation failed (exception_type=%s)',
+                type(e).__name__,
+            )
             return Response({
                 'error': 'Failed to authenticate via social provider'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -260,7 +263,7 @@ class LogoutView(APIView):
                 'message': 'Successfully logged out'
             }, status=status.HTTP_200_OK)
         except Exception as e:
-            logger.error(f"Logout error: {str(e)}")
+            logger.error('Logout failed (exception_type=%s)', type(e).__name__)
             return Response({
                 'error': 'Invalid token or already logged out'
             }, status=status.HTTP_400_BAD_REQUEST)
@@ -297,7 +300,10 @@ class TokenRefreshView(JWTTokenRefreshView):
                         user_agent=self.get_user_agent(request)
                     )
         except Exception as e:
-            logger.error(f"Token refresh logging error: {str(e)}")
+            logger.error(
+                'Token refresh activity logging failed (exception_type=%s)',
+                type(e).__name__,
+            )
         
         return response
     

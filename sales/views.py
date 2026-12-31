@@ -10,12 +10,15 @@ Endpoints:
 - POST /customers/ - Create customer
 """
 
-from decimal import Decimal
+import logging
+import uuid
+from decimal import Decimal, InvalidOperation
 from rest_framework import viewsets, status, permissions, generics
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
 
 from .models import Sale, SaleItem, Customer, StockMovement, CustomerPayment, CustomerLedgerEntry
@@ -32,6 +35,9 @@ from .serializers import (
 )
 from .services import SaleCompletionService, SaleVoidService
 from pharmacy.models import PharmacyMembership
+
+
+logger = logging.getLogger(__name__)
 
 
 class CustomerViewSet(viewsets.ModelViewSet):
@@ -115,9 +121,46 @@ class CustomerViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     @transaction.atomic
     def record_payment(self, request, pk=None):
-        customer = Customer.objects.select_for_update().get(
-            pk=self.get_object().pk,
-        )
+        accessible_customer = self.get_object()
+        customer = Customer.objects.select_for_update().get(pk=accessible_customer.pk)
+
+        try:
+            idempotency_key = str(uuid.UUID(request.headers.get('Idempotency-Key', '')))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValidationError({'detail': 'A valid payment request key is required.'}) from exc
+
+        existing_payment = CustomerPayment.objects.filter(
+            customer=customer,
+            idempotency_key=idempotency_key,
+        ).first()
+        if existing_payment is not None:
+            try:
+                requested_amount = Decimal(str(request.data.get('amount')))
+            except (InvalidOperation, TypeError, ValueError):
+                requested_amount = None
+
+            same_request = (
+                requested_amount is not None
+                and requested_amount.is_finite()
+                and requested_amount == existing_payment.amount
+                and request.data.get('payment_method', 'CASH') == existing_payment.payment_method
+                and request.data.get('reference', '') == existing_payment.reference
+                and request.data.get('notes', '') == existing_payment.notes
+                and str(request.data.get('sale_id') or '') == str(existing_payment.sale_id or '')
+            )
+            if not same_request:
+                return Response(
+                    {'detail': 'This payment request key was already used for different payment details.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            ledger_entry = existing_payment.ledger_entries.get(entry_type='PAYMENT')
+            return Response({
+                'payment': CustomerPaymentSerializer(existing_payment).data,
+                'ledger_entry': CustomerLedgerEntrySerializer(ledger_entry).data,
+                'new_balance': ledger_entry.balance_after,
+            }, status=status.HTTP_201_CREATED)
+
         serializer = CustomerPaymentSerializer(data=request.data, context={'customer': customer})
         serializer.is_valid(raise_exception=True)
 
@@ -129,6 +172,14 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 return Response({'detail': 'Sale not found for this customer.'}, status=status.HTTP_400_BAD_REQUEST)
             if sale.status != 'COMPLETED':
                 return Response({'detail': 'Only completed sales can receive customer payments.'}, status=status.HTTP_400_BAD_REQUEST)
+            already_linked = sale.customer_payments.filter(
+                sale_balance_applied=False,
+            ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+            if serializer.validated_data['amount'] > sale.remaining_balance - already_linked:
+                return Response(
+                    {'detail': 'Payment cannot exceed the remaining balance on this sale.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         starting_balance = Customer.initialize_ledger(
             customer.pk,
@@ -143,6 +194,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
             reference=serializer.validated_data.get('reference', ''),
             notes=serializer.validated_data.get('notes', ''),
             recorded_by=request.user,
+            idempotency_key=idempotency_key,
         )
 
         remaining_balance = max(Decimal('0.00'), starting_balance - payment.amount)
@@ -153,14 +205,11 @@ class CustomerViewSet(viewsets.ModelViewSet):
             payment=payment,
             entry_type='PAYMENT',
             amount=payment.amount,
-            description='Customer payment',
+            description='Debt Repayment',
             notes=payment.notes,
             balance_after=remaining_balance,
             created_by=request.user,
         )
-
-        if sale is not None:
-            sale.apply_customer_payment(payment.amount)
 
         return Response({
             'payment': CustomerPaymentSerializer(payment).data,
@@ -336,10 +385,12 @@ class SaleViewSet(viewsets.ModelViewSet):
                 {'detail': str(e)},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        except Exception as e:
+        except Exception:
+            logger.exception('Unexpected error while completing sale')
+            transaction.set_rollback(True)
             return Response(
-                {'detail': f"Error completing sale: {str(e)}"},
-                status=status.HTTP_400_BAD_REQUEST
+                {'detail': 'Unable to complete the sale right now. Please try again.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
     
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated, CanVoidSale])
@@ -439,10 +490,12 @@ class SaleViewSet(viewsets.ModelViewSet):
             item_serializer = SaleItemDetailSerializer(item)
             return Response(item_serializer.data, status=status.HTTP_201_CREATED)
         
-        except Exception as e:
+        except Exception:
+            logger.exception('Unexpected error while adding a sale item')
+            transaction.set_rollback(True)
             return Response(
-                {'detail': str(e)},
-                status=status.HTTP_400_BAD_REQUEST
+                {'detail': 'Unable to update the sale right now. Please try again.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
     
     @action(detail=True, methods=['get'])

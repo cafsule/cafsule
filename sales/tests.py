@@ -34,7 +34,10 @@ from inventory.models import (
     PharmacyInventoryUnitConfiguration,
     PharmacyPackagingPrice,
 )
-from sales.models import Sale, SaleItem, SaleItemBatchAllocation, Customer, CustomerLedgerEntry, StockMovement
+from sales.models import (
+    Sale, SaleItem, SaleItemBatchAllocation, Customer, CustomerLedgerEntry,
+    CustomerPayment, StockMovement,
+)
 from sales.serializers import (
     CustomerSerializer,
     SaleDetailSerializer,
@@ -1479,6 +1482,32 @@ class CustomerCreditAndPaymentTestCase(TestCase):
             customer_type='REGISTERED',
         )
 
+    def _create_credit_sale(self, total=Decimal('5000.00')):
+        return Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=self.customer,
+            receipt_number=generate_receipt_number(self.pharmacy.id),
+            status='COMPLETED',
+            subtotal=total,
+            discount=Decimal('0.00'),
+            tax=Decimal('0.00'),
+            total=total,
+            payment_status='PENDING',
+            payment_method='DEBT',
+            amount_paid=Decimal('0.00'),
+            sold_by=self.owner,
+        )
+
+    def _record_payment(self, amount, idempotency_key, **extra_data):
+        client = APIClient()
+        client.force_authenticate(self.owner)
+        return client.post(
+            reverse('sales:customer-record-payment', kwargs={'pk': self.customer.pk}),
+            {'amount': str(amount), 'payment_method': 'CASH', **extra_data},
+            format='json',
+            HTTP_IDEMPOTENCY_KEY=idempotency_key,
+        )
+
     def test_customer_credit_balance_uses_completed_sales_only(self):
         Sale.objects.create(
             pharmacy=self.pharmacy,
@@ -1533,6 +1562,7 @@ class CustomerCreditAndPaymentTestCase(TestCase):
             ),
             {'amount': '40.00', 'payment_method': 'CASH'},
             format='json',
+            HTTP_IDEMPOTENCY_KEY='00000000-0000-4000-8000-000000000001',
         )
 
         historical_sale.refresh_from_db()
@@ -1547,6 +1577,134 @@ class CustomerCreditAndPaymentTestCase(TestCase):
         self.assertEqual(historical_sale.total, Decimal('200.00'))
         self.assertEqual(historical_sale.amount_paid, Decimal('50.00'))
         self.assertEqual(historical_sale.status, 'COMPLETED')
+
+    def test_partial_debt_repayment_records_payment_and_preserves_original_sale(self):
+        sale = self._create_credit_sale()
+        key = '00000000-0000-4000-8000-000000000002'
+
+        response = self._record_payment(
+            '2000.00',
+            key,
+            reference='CASH-REF-1',
+            notes='Part payment',
+        )
+
+        sale.refresh_from_db()
+        payment = CustomerPayment.objects.get(idempotency_key=key)
+        ledger_entry = CustomerLedgerEntry.objects.get(payment=payment)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['new_balance'], Decimal('3000.00'))
+        self.assertEqual(response.data['payment']['transaction_type'], 'DEBT_REPAYMENT')
+        self.assertEqual(response.data['payment']['transaction_type_display'], 'Debt Repayment')
+        self.assertEqual(payment.amount, Decimal('2000.00'))
+        self.assertEqual(payment.customer_id, self.customer.id)
+        self.assertEqual(payment.pharmacy_id, self.pharmacy.id)
+        self.assertEqual(payment.payment_method, 'CASH')
+        self.assertEqual(payment.reference, 'CASH-REF-1')
+        self.assertIsNotNone(payment.created_at)
+        self.assertEqual(ledger_entry.entry_type, 'PAYMENT')
+        self.assertEqual(ledger_entry.description, 'Debt Repayment')
+        self.assertEqual(ledger_entry.balance_after, Decimal('3000.00'))
+        self.assertEqual(self.customer.outstanding_balance, Decimal('3000.00'))
+        self.assertEqual(self.customer.total_paid, Decimal('2000.00'))
+        self.assertEqual(sale.total, Decimal('5000.00'))
+        self.assertEqual(sale.amount_paid, Decimal('0.00'))
+        self.assertEqual(sale.payment_status, 'PENDING')
+        self.assertEqual(sale.status, 'COMPLETED')
+
+        history_response = APIClient()
+        history_response.force_authenticate(self.owner)
+        history_response = history_response.get(
+            reverse('sales:customer-payments', kwargs={'pk': self.customer.pk})
+        )
+        self.assertEqual(history_response.status_code, 200)
+        self.assertEqual(history_response.data[0]['transaction_type_display'], 'Debt Repayment')
+
+    def test_full_debt_repayment_clears_balance_without_changing_sale(self):
+        sale = self._create_credit_sale()
+
+        response = self._record_payment(
+            '5000.00',
+            '00000000-0000-4000-8000-000000000003',
+        )
+
+        sale.refresh_from_db()
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['new_balance'], Decimal('0.00'))
+        self.assertEqual(self.customer.outstanding_balance, Decimal('0.00'))
+        self.assertEqual(sale.amount_paid, Decimal('0.00'))
+        self.assertEqual(sale.payment_status, 'PENDING')
+        self.assertEqual(sale.total, Decimal('5000.00'))
+
+    def test_repeated_payment_request_is_idempotent_and_conflicting_reuse_is_rejected(self):
+        self._create_credit_sale()
+        key = '00000000-0000-4000-8000-000000000004'
+
+        first = self._record_payment('2000.00', key)
+        repeated = self._record_payment('2000.00', key)
+        conflicting = self._record_payment('1000.00', key)
+
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertEqual(repeated.status_code, 201, repeated.data)
+        self.assertEqual(repeated.data['payment']['id'], first.data['payment']['id'])
+        self.assertEqual(conflicting.status_code, 409)
+        self.assertEqual(CustomerPayment.objects.count(), 1)
+        self.assertEqual(
+            CustomerLedgerEntry.objects.filter(entry_type='PAYMENT').count(),
+            1,
+        )
+        self.assertEqual(self.customer.outstanding_balance, Decimal('3000.00'))
+
+    def test_invalid_and_overpayment_amounts_are_rejected(self):
+        self._create_credit_sale()
+
+        for index, amount in enumerate(('0.00', '-1.00', '5000.01'), start=5):
+            with self.subTest(amount=amount):
+                response = self._record_payment(
+                    amount,
+                    f'00000000-0000-4000-8000-{index:012d}',
+                )
+                self.assertEqual(response.status_code, 400, response.data)
+
+        self.assertEqual(CustomerPayment.objects.count(), 0)
+        self.assertEqual(self.customer.outstanding_balance, Decimal('5000.00'))
+
+    def test_staff_cannot_record_payment_for_another_pharmacy_customer(self):
+        other_owner = User.objects.create_user(
+            email='other-credit-owner@test.com',
+            password='testpass123',
+            role='PHARMACY_OWNER',
+        )
+        other_pharmacy = PharmacyBrand.objects.create(
+            owner=other_owner,
+            legal_name='Other Credit Pharmacy',
+            brand_name='Other Credit Pharmacy',
+            verification_status='VERIFIED',
+        )
+        staff = User.objects.create_user(
+            email='other-pharmacy-staff@test.com',
+            password='testpass123',
+            role='PHARMACY_STAFF',
+        )
+        PharmacyMembership.objects.create(
+            user=staff,
+            pharmacy=other_pharmacy,
+            role='PHARMACY_STAFF',
+            status='APPROVED',
+        )
+        self._create_credit_sale()
+
+        client = APIClient()
+        client.force_authenticate(staff)
+        response = client.post(
+            reverse('sales:customer-record-payment', kwargs={'pk': self.customer.pk}),
+            {'amount': '2000.00', 'payment_method': 'CASH'},
+            format='json',
+            HTTP_IDEMPOTENCY_KEY='00000000-0000-4000-8000-000000000010',
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(CustomerPayment.objects.count(), 0)
 
     def test_customer_payment_application_updates_sale_and_respects_remaining_balance(self):
         sale = Sale.objects.create(

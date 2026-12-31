@@ -82,13 +82,23 @@ class CustomerLedgerEntrySerializer(serializers.ModelSerializer):
 class CustomerPaymentSerializer(serializers.ModelSerializer):
     """Record a customer payment against the pharmacy account."""
 
+    transaction_type = serializers.SerializerMethodField()
+    transaction_type_display = serializers.SerializerMethodField()
+
     class Meta:
         model = CustomerPayment
         fields = (
             'id', 'customer', 'pharmacy', 'sale', 'amount', 'payment_method',
-            'reference', 'notes', 'recorded_by', 'created_at'
+            'reference', 'notes', 'recorded_by', 'created_at',
+            'transaction_type', 'transaction_type_display'
         )
         read_only_fields = ('id', 'customer', 'pharmacy', 'recorded_by', 'created_at')
+
+    def get_transaction_type(self, obj):
+        return 'DEBT_REPAYMENT'
+
+    def get_transaction_type_display(self, obj):
+        return 'Debt Repayment'
 
     def validate_amount(self, value):
         if value <= Decimal('0.00'):

@@ -2,7 +2,8 @@ from decimal import Decimal
 from datetime import date, datetime, time
 
 from django.db import models
-from django.db.models import Count, F, Sum
+from django.db.models import Count, DecimalField, F, OuterRef, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
@@ -12,7 +13,7 @@ from rest_framework.views import APIView
 
 from inventory.models import CustomerReturn, InventoryBatch, PharmacyInventoryItem
 from pharmacy.models import PharmacyBrand
-from sales.models import Sale, SaleItem, StockMovement
+from sales.models import CustomerPayment, Sale, SaleItem, StockMovement
 
 from .permissions import IsReportingAllowed
 from .utils import BUSINESS_TIMEZONE, get_default_report_window, resolve_user_pharmacy
@@ -124,8 +125,40 @@ class DailyOperationsSummaryView(BaseReportView):
     def get(self, request, *args, **kwargs):
         sales = self.get_period_sales()
         paid_sales = sales.filter(payment_status='PAID')
-        payment_totals = paid_sales.values('payment_method').annotate(amount=Sum('amount_paid'))
-        payment_map = {row['payment_method']: row['amount'] or Decimal('0.00') for row in payment_totals}
+        amount_field = DecimalField(max_digits=12, decimal_places=2)
+        linked_repayments = CustomerPayment.objects.filter(
+            sale_id=OuterRef('pk'),
+            sale_balance_applied=True,
+        ).order_by().values('sale_id').annotate(total=Sum('amount')).values('total')[:1]
+        paid_sales = paid_sales.annotate(
+            applied_repayment_total=Coalesce(
+                Subquery(linked_repayments, output_field=amount_field),
+                Value(Decimal('0.00')),
+                output_field=amount_field,
+            )
+        )
+        sale_payment_totals = paid_sales.values('payment_method').annotate(
+            amount=Sum(
+                Greatest(
+                    F('amount_paid') - F('applied_repayment_total'),
+                    Value(Decimal('0.00')),
+                    output_field=amount_field,
+                )
+            )
+        )
+        payment_map = {
+            row['payment_method']: row['amount'] or Decimal('0.00')
+            for row in sale_payment_totals
+        }
+        repayment_totals = self.get_bounded_queryset(
+            self.get_pharmacy_queryset(CustomerPayment),
+            'created_at',
+        ).values('payment_method').annotate(amount=Sum('amount'))
+        for row in repayment_totals:
+            payment_map[row['payment_method']] = payment_map.get(
+                row['payment_method'],
+                Decimal('0.00'),
+            ) + (row['amount'] or Decimal('0.00'))
         digital_methods = ('POS', 'BANK_TRANSFER', 'MOBILE_MONEY')
 
         sale_totals = sales.aggregate(

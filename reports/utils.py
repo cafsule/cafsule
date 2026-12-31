@@ -2,6 +2,7 @@ from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 from django.utils import timezone
+from pharmacy.models import PharmacyBrand
 
 BUSINESS_TIMEZONE = ZoneInfo('Africa/Lagos')
 
@@ -36,7 +37,7 @@ def resolve_user_pharmacy(request):
     if user.role == 'PHARMACY_OWNER':
         try:
             return user.owned_pharmacy_brand
-        except Exception:
+        except PharmacyBrand.DoesNotExist:
             return None
 
     membership = user.pharmacy_memberships.filter(status='APPROVED').select_related('pharmacy').first()

@@ -10,6 +10,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from django.contrib.gis.geos import Point
 from django.contrib.gis.measure import D
 from django.contrib.gis.db.models.functions import Distance
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import Http404
 from django.conf import settings
 from .models import PharmacyBrand, PharmacyBrandImage, PharmacyMembership, PharmacyVerificationDocument
@@ -234,18 +235,24 @@ class PharmacyNearbyView(generics.ListAPIView):
             validate_latitude(lat)
             validate_longitude(lng)
             validate_radius_km(radius)
-        except Exception as e:
+        except DjangoValidationError as e:
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
         # Ensure PostGIS is available
         engine = settings.DATABASES.get('default', {}).get('ENGINE', '')
         if 'postgis' not in engine:
-            return Response({'detail': 'Geospatial queries are not available on this database'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {'detail': 'Nearby pharmacy search is temporarily unavailable.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         try:
             user_point = Point(float(lng), float(lat), srid=4326)
-        except Exception:
-            return Response({'detail': 'Invalid coordinates'}, status=status.HTTP_400_BAD_REQUEST)
+        except (TypeError, ValueError):
+            return Response(
+                {'detail': 'Please enter valid location coordinates.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         qs = PharmacyBrand.objects.filter(verification_status='VERIFIED', location__distance_lte=(user_point, D(km=float(radius))))
         qs = qs.annotate(distance=Distance('location', user_point)).order_by('distance')

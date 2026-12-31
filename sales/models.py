@@ -226,6 +226,8 @@ class CustomerPayment(models.Model):
         related_name='customer_payments_recorded',
         help_text='User who recorded the payment'
     )
+    idempotency_key = models.CharField(max_length=64, blank=True, default='')
+    sale_balance_applied = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -235,6 +237,13 @@ class CustomerPayment(models.Model):
         indexes = [
             models.Index(fields=['customer', 'created_at']),
             models.Index(fields=['pharmacy', 'created_at']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['customer', 'idempotency_key'],
+                condition=~models.Q(idempotency_key=''),
+                name='sales_customer_payment_idempotency_key_uniq',
+            ),
         ]
 
     def __str__(self):

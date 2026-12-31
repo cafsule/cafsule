@@ -8,7 +8,7 @@ from rest_framework.test import APIClient
 from inventory.models import PharmacyInventoryItem, InventoryBatch
 from medicine.models import Medicine
 from pharmacy.models import PharmacyBrand, PharmacyMembership
-from sales.models import Sale, SaleItem, StockMovement
+from sales.models import Customer, CustomerPayment, Sale, SaleItem, StockMovement
 
 User = get_user_model()
 
@@ -215,6 +215,75 @@ class ReportsAPITestCase(TestCase):
 
 
 class OperationalReportsAPITestCase(ReportsAPITestCase):
+    def test_operations_summary_includes_repayments_without_double_counting_sales(self):
+        self.client.force_authenticate(self.owner)
+        customer = Customer.objects.create(
+            pharmacy=self.pharmacy,
+            first_name='Credit',
+            customer_type='REGISTERED',
+        )
+        paid_sale = self._create_completed_sale(total=Decimal('1000.00'), payment_method='CASH')
+        CustomerPayment.objects.create(
+            customer=customer,
+            pharmacy=self.pharmacy,
+            sale=paid_sale,
+            amount=Decimal('200.00'),
+            payment_method='CASH',
+            sale_balance_applied=True,
+            recorded_by=self.manager,
+        )
+        credit_sale = Sale.objects.create(
+            pharmacy=self.pharmacy,
+            customer=customer,
+            receipt_number='CREDIT-001',
+            status='COMPLETED',
+            payment_status='PENDING',
+            payment_method='DEBT',
+            subtotal=Decimal('5000.00'),
+            total=Decimal('5000.00'),
+            amount_paid=Decimal('0.00'),
+            sold_by=self.manager,
+            completed_at=timezone.now(),
+        )
+        CustomerPayment.objects.create(
+            customer=customer,
+            pharmacy=self.pharmacy,
+            amount=Decimal('2000.00'),
+            payment_method='BANK_TRANSFER',
+            reference='TRANSFER-001',
+            recorded_by=self.manager,
+        )
+        other_customer = Customer.objects.create(
+            pharmacy=self.other_pharmacy,
+            first_name='Other',
+            customer_type='REGISTERED',
+        )
+        CustomerPayment.objects.create(
+            customer=other_customer,
+            pharmacy=self.other_pharmacy,
+            amount=Decimal('9000.00'),
+            payment_method='CASH',
+            recorded_by=self.other_owner,
+        )
+
+        response = self.client.get('/api/reports/operations/summary/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['sales']['completed_sales'], 2)
+        self.assertEqual(response.data['sales']['gross_sales'], '6000.00')
+        self.assertEqual(response.data['sales']['cash_received'], '1000.00')
+        self.assertEqual(response.data['sales']['digital_received'], '2000.00')
+        self.assertEqual(response.data['sales']['payment_methods']['CASH'], '1000.00')
+        self.assertEqual(response.data['sales']['payment_methods']['BANK_TRANSFER'], '2000.00')
+        self.assertEqual(Sale.objects.filter(pharmacy=self.pharmacy).count(), 2)
+        self.assertEqual(credit_sale.amount_paid, Decimal('0.00'))
+
+        dashboard_response = self.client.get('/api/reports/dashboard/')
+
+        self.assertEqual(dashboard_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(dashboard_response.data['sales']['transactions'], 2)
+        self.assertEqual(dashboard_response.data['sales']['revenue'], '6000.00')
+
     def test_operations_summary_aggregates_sales_payments_and_movements(self):
         self.client.force_authenticate(self.owner)
         self._create_completed_sale(total=Decimal('200.00'), payment_method='CASH', quantity=2)
