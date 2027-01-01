@@ -2,6 +2,7 @@ from rest_framework import status, generics, permissions, throttling as throttle
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken, AccessToken
 from rest_framework_simplejwt.views import TokenRefreshView as JWTTokenRefreshView
 from django.utils import timezone
@@ -283,22 +284,27 @@ class TokenRefreshView(JWTTokenRefreshView):
     """Token refresh endpoint with activity logging"""
     
     def post(self, request, *args, **kwargs):
+        # Read the user before refreshing: rotation blacklists the submitted token.
+        user_id = None
+        refresh_token = request.data.get('refresh')
+        if refresh_token:
+            try:
+                user_id = RefreshToken(refresh_token).payload.get('user_id')
+            except TokenError:
+                pass  # super().post() rejects the token with a 401.
+
         response = super().post(request, *args, **kwargs)
-        
+
         # Log refresh activity
         try:
-            refresh_token = request.data.get('refresh')
-            if refresh_token:
-                token = RefreshToken(refresh_token)
-                user_id = token.payload.get('user_id')
-                if user_id:
-                    user = User.objects.get(id=user_id)
-                    UserActivityLog.objects.create(
-                        user=user,
-                        action='TOKEN_REFRESH',
-                        ip_address=self.get_client_ip(request),
-                        user_agent=self.get_user_agent(request)
-                    )
+            if user_id:
+                user = User.objects.get(id=user_id)
+                UserActivityLog.objects.create(
+                    user=user,
+                    action='TOKEN_REFRESH',
+                    ip_address=self.get_client_ip(request),
+                    user_agent=self.get_user_agent(request)
+                )
         except Exception as e:
             logger.error(
                 'Token refresh activity logging failed (exception_type=%s)',
