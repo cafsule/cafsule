@@ -1,6 +1,7 @@
 from django.core import mail
 from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import User, UserActivityLog
 from .serializers import SocialAuthSerializer
@@ -186,3 +187,19 @@ class PlatformActivityEndpointTests(TestCase):
         actions = {item['action'] for item in payload}
         self.assertIn('Registration', actions)
         self.assertIn('Submitted', actions)
+
+
+class TokenRefreshActivityTests(TestCase):
+    def test_refresh_records_activity_despite_rotation(self):
+        user = User.objects.create_user(
+            email='refresh@example.com', password='test-pass-123'
+        )
+        refresh = str(RefreshToken.for_user(user))
+
+        response = self.client.post('/api/auth/token/refresh/', {'refresh': refresh})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            UserActivityLog.objects.filter(user=user, action='TOKEN_REFRESH').exists()
+        )
+
