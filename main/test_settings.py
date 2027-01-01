@@ -48,6 +48,48 @@ class ProductionCorsOriginValidationTests(SimpleTestCase):
                 response = middleware(request)
                 self.assertEqual(response['Access-Control-Allow-Origin'], origin)
 
+    @override_settings(
+        CORS_ALLOWED_ORIGINS=['https://frontend.cafsule.test'],
+        CORS_ALLOW_ALL_ORIGINS=False,
+        CORS_ALLOW_CREDENTIALS=False,
+    )
+    def test_payment_preflight_allows_frontend_origin_method_and_headers_without_credentials(self):
+        origin = 'https://frontend.cafsule.test'
+        request = RequestFactory().options(
+            '/api/sales/customers/00000000-0000-4000-8000-000000000001/record_payment/',
+            HTTP_ORIGIN=origin,
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS='authorization, content-type, idempotency-key',
+        )
+        response = CorsMiddleware(lambda request: HttpResponse())(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Access-Control-Allow-Origin'], origin)
+        self.assertIn('POST', response['Access-Control-Allow-Methods'].split(', '))
+        self.assertIn('OPTIONS', response['Access-Control-Allow-Methods'].split(', '))
+        allowed_headers = {
+            header.strip().lower()
+            for header in response['Access-Control-Allow-Headers'].split(',')
+        }
+        self.assertTrue({'authorization', 'content-type', 'idempotency-key'} <= allowed_headers)
+        self.assertNotIn('Access-Control-Allow-Credentials', response)
+
+    @override_settings(
+        CORS_ALLOWED_ORIGINS=['https://frontend.cafsule.test'],
+        CORS_ALLOW_ALL_ORIGINS=False,
+        CORS_ALLOW_CREDENTIALS=False,
+    )
+    def test_payment_preflight_does_not_allow_an_unconfigured_origin(self):
+        request = RequestFactory().options(
+            '/api/sales/customers/00000000-0000-4000-8000-000000000001/record_payment/',
+            HTTP_ORIGIN='https://untrusted.cafsule.test',
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS='authorization, content-type, idempotency-key',
+        )
+        response = CorsMiddleware(lambda request: HttpResponse())(request)
+
+        self.assertNotIn('Access-Control-Allow-Origin', response)
+
 
 class ProductionFrontendSettingsTests(SimpleTestCase):
     def run_production_settings(self, **overrides):

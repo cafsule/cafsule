@@ -1669,6 +1669,24 @@ class CustomerCreditAndPaymentTestCase(TestCase):
         self.assertEqual(CustomerPayment.objects.count(), 0)
         self.assertEqual(self.customer.outstanding_balance, Decimal('5000.00'))
 
+    def test_unauthenticated_user_cannot_record_customer_payment(self):
+        self._create_credit_sale()
+        client = APIClient()
+
+        response = client.post(
+            reverse('sales:customer-record-payment', kwargs={'pk': self.customer.pk}),
+            {
+                'amount': '2000.00',
+                'payment_method': 'CASH',
+            },
+            format='json',
+            HTTP_IDEMPOTENCY_KEY='00000000-0000-4000-8000-000000000011',
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(CustomerPayment.objects.count(), 0)
+        self.assertEqual(self.customer.outstanding_balance, Decimal('5000.00'))
+
     def test_staff_cannot_record_payment_for_another_pharmacy_customer(self):
         other_owner = User.objects.create_user(
             email='other-credit-owner@test.com',

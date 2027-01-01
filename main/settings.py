@@ -7,6 +7,7 @@ from urllib.parse import quote_plus
 import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+from corsheaders.defaults import default_headers
 
 
 _LOCAL_DEVELOPMENT_CORS_ORIGIN = 'http://localhost:5173'
@@ -407,6 +408,8 @@ REST_FRAMEWORK = {
 
 # Development may opt into open CORS; production defaults to an explicit allowlist.
 CORS_ALLOW_ALL_ORIGINS = _get_bool_env('CORS_ALLOW_ALL_ORIGINS', str(DEBUG))
+CORS_ALLOW_CREDENTIALS = False
+CORS_ALLOW_HEADERS = (*default_headers, 'idempotency-key')
 
 # Or more securely (recommended)
 _default_cors_origins = (
